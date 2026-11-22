@@ -1,0 +1,28 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local data, models, and secrets
+.env
+.env.*
+data/
+models/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+
+# IDEs & OS
+.idea/
+.vscode/
+.DS_Store

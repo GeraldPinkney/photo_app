@@ -1,0 +1,75 @@
+---
+name: github-tracking
+description: >-
+  Use this skill when checking backlog priorities, creating issues, starting work
+  on an issue, moving items on the GitHub Project board, or closing completed work
+  for photo_app via the gh CLI.
+---
+
+# GitHub Issues & Projects Workflow
+
+Use the `gh` CLI to keep GitHub Issues and the project board synchronized with work in this repo.
+
+## Project Configuration
+- **Owner:** `GeraldPinkney`
+- **Repository:** `GeraldPinkney/photo_app`
+- **Project Number:** `5`
+- **Project URL:** `https://github.com/users/GeraldPinkney/projects/5`
+- **Status Field Name:** `Status`
+- **Status Options:** `Todo`, `In Progress`, `Done`
+
+## Prerequisites Check
+Verify authentication and required scopes (`repo`, `project`) before running board commands:
+```bash
+gh auth status
+```
+If the `project` scope is missing, ask the user to run `gh auth refresh -s project` in their terminal.
+
+## Common Operations
+
+### 1. Inspect Backlog / Board
+List open issues:
+```bash
+gh issue list --state open
+```
+List items on the project board:
+```bash
+gh project item-list 5 --owner GeraldPinkney
+```
+
+### 2. Create an Issue and Add It to the Board
+```bash
+gh issue create --title "<concise title>" --body "<acceptance criteria & context>"
+gh project item-add 5 --owner GeraldPinkney --url <ISSUE_URL>
+gh project item-edit 5 --owner GeraldPinkney \
+  --url <ISSUE_URL> --field "Status" --value "Todo"
+```
+
+### 3. Start Work on an Issue
+1. Read the full issue details and comments:
+   ```bash
+   gh issue view <ISSUE_NUMBER>
+   ```
+2. Move the board item to **In Progress**:
+   ```bash
+   gh project item-edit 5 --owner GeraldPinkney \
+     --url <ISSUE_URL> --field "Status" --value "In Progress"
+   ```
+3. Create a dedicated git branch (e.g., `git checkout -b issue-<ISSUE_NUMBER>-short-slug`).
+
+### 4. Finish Work on an Issue
+1. Verify tests and lint pass (`uv run ruff check . && uv run ruff format --check . && uv run pytest`).
+2. Summarize what changed and reference the issue (`Closes #<ISSUE_NUMBER>`) in the commit/PR or comment:
+   ```bash
+   gh issue comment <ISSUE_NUMBER> --body "<summary of changes & verification>"
+   ```
+3. Close the issue (or merge a PR that closes it) and move the board item to **Done**:
+   ```bash
+   gh issue close <ISSUE_NUMBER>
+   gh project item-edit 5 --owner GeraldPinkney \
+     --url <ISSUE_URL> --field "Status" --value "Done"
+   ```
+
+## Guardrails
+- Never push commits, open PRs, or close issues without the user's confirmation unless explicitly asked.
+- Verify status changes by checking `gh project item-list 5 --owner GeraldPinkney` if a board update is uncertain.
