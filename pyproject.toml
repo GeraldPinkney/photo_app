@@ -12,6 +12,9 @@ heic = [
     "pillow-heif>=0.18",
 ]
 
+[project.scripts]
+photo-app = "photo_app.cli:main"
+
 [dependency-groups]
 dev = [
     "mypy>=1.13",
