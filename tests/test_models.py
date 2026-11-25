@@ -1,11 +1,21 @@
 import ast
 import sys
 from dataclasses import FrozenInstanceError
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from photo_app.models import ClassificationResult, Photo, PhotoAnalysis, PhotoFingerprint
+from photo_app.models import (
+    AdmissionConfig,
+    ClassificationResult,
+    DeduplicationConfig,
+    ExifMetadata,
+    Photo,
+    PhotoAnalysis,
+    PhotoFingerprint,
+    QualityReport,
+)
 
 
 def test_photo_with_fingerprint_and_immutability() -> None:
@@ -83,6 +93,55 @@ def test_photo_analysis_container() -> None:
     result = ClassificationResult(categories=("family",), scores={"family": 0.95})
     classified = PhotoAnalysis(photo=photo, classification=result)
     assert classified.classification == result
+    assert classified.exif is None
+    assert classified.quality is None
+    assert classified.dhash is None
+    assert classified.cluster_id is None
+    assert classified.is_cluster_representative is True
+    assert classified.error is None
+
+
+def test_stage1_models_defaults_and_properties() -> None:
+    exif = ExifMetadata(
+        captured_at=datetime(2025, 6, 15, 10, 30, 0),
+        width=4032,
+        height=3024,
+        orientation=1,
+        camera_make="Apple",
+        camera_model="iPhone 15",
+        latitude=37.7749,
+        longitude=-122.4194,
+    )
+    assert exif.width == 4032
+    assert exif.camera_model == "iPhone 15"
+
+    quality = QualityReport(
+        width=1920,
+        height=1200,
+        luma=128.5,
+        sharpness=412.0,
+        sharpness_weight=0.85,
+        admission_reject=None,
+        needs_backdrop=False,
+    )
+    assert quality.aspect == pytest.approx(1.6)
+    assert quality.admission_reject is None
+
+    admission = AdmissionConfig()
+    assert admission.min_long_side == 1200
+    assert admission.min_aspect == pytest.approx(0.55)
+    assert admission.max_aspect == pytest.approx(2.4)
+    assert admission.cover_min_long_side == 1920
+    assert admission.single_max_aspect == pytest.approx(2.2)
+    assert admission.screenshot_extensions == (".png", ".webp")
+    assert admission.screenshot_min_luma == pytest.approx(235.0)
+
+    dedup = DeduplicationConfig()
+    assert dedup.max_hamming == 8
+    assert dedup.max_gap_seconds == pytest.approx(90.0)
+
+    with pytest.raises(FrozenInstanceError):
+        admission.min_long_side = 800  # type: ignore[misc]
 
 
 def test_models_module_is_leaf_only_stdlib() -> None:

@@ -3,7 +3,14 @@ name = "photo-app"
 version = "0.1.0"
 description = "Python photo classifier starter project configured for Antigravity."
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pillow>=10.4",
+]
+
+[project.optional-dependencies]
+heic = [
+    "pillow-heif>=0.18",
+]
 
 [dependency-groups]
 dev = [
