@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path, PurePosixPath
+from typing import Literal
+
+RejectReason = Literal["too_small", "aspect", "screenshot"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +35,61 @@ class Photo:
             raise ValueError(f"rel_path must be a POSIX relative path: {self.rel_path!r}")
         if ".." in PurePosixPath(self.rel_path).parts:
             raise ValueError(f"rel_path must not traverse parent directories: {self.rel_path!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class ExifMetadata:
+    """Stage 1 capture metadata and upright dimensions extracted from EXIF/filename."""
+
+    captured_at: datetime | None = None
+    width: int | None = None
+    height: int | None = None
+    orientation: int | None = None
+    camera_make: str | None = None
+    camera_model: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionConfig:
+    """Configurable thresholds for 1920x1200 display admission and backdrop routing."""
+
+    min_long_side: int = 1200
+    min_aspect: float = 0.55
+    max_aspect: float = 2.4
+    cover_min_long_side: int = 1920
+    single_max_aspect: float = 2.2
+    screenshot_extensions: tuple[str, ...] = (".png", ".webp")
+    screenshot_min_luma: float = 235.0
+    screenshot_target_aspect: float = 1.6
+    screenshot_aspect_tolerance: float = 0.01
+
+
+@dataclass(frozen=True, slots=True)
+class DeduplicationConfig:
+    """Configurable thresholds for burst and near-duplicate clustering."""
+
+    max_hamming: int = 8
+    max_gap_seconds: float = 90.0
+
+
+@dataclass(frozen=True, slots=True)
+class QualityReport:
+    """Stage 1 image quality, admission, and backdrop metrics."""
+
+    width: int
+    height: int
+    luma: float
+    sharpness: float
+    sharpness_weight: float | None = None
+    admission_reject: RejectReason | None = None
+    needs_backdrop: bool = False
+
+    @property
+    def aspect(self) -> float:
+        """Return width / height aspect ratio."""
+        return self.width / self.height
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,3 +120,9 @@ class PhotoAnalysis:
 
     photo: Photo
     classification: ClassificationResult | None = None
+    exif: ExifMetadata | None = None
+    quality: QualityReport | None = None
+    dhash: int | None = None
+    cluster_id: int | None = None
+    is_cluster_representative: bool = True
+    error: str | None = None

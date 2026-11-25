@@ -1,10 +1,12 @@
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from PIL import Image, ImageDraw, ImageFilter
 
 from photo_app.classifiers import Classifier
-from photo_app.models import ClassificationResult, Photo
+from photo_app.models import AdmissionConfig, ClassificationResult, Photo
 from photo_app.pipeline import PhotoPipeline, classify_directory
 
 
@@ -146,3 +148,94 @@ def test_classify_directory_convenience_helper(tmp_path: Path) -> None:
     assert analyses[0].classification is not None
     assert analyses[0].classification.top_category == "travel"
     assert analyses[0].classification.tags == ("mountain",)
+
+
+def _write_synthetic_jpeg(
+    path: Path,
+    size: tuple[int, int],
+    *,
+    dt_original: str | None = None,
+    blur_radius: float = 0.0,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", size, color=(80, 120, 160))
+    draw = ImageDraw.Draw(img)
+    width, height = size
+    # Horizontal gradient + crisp vertical bars so blurred copies keep a near-identical dHash
+    # while having strictly lower Laplacian sharpness.
+    for x in range(0, width, 24):
+        shade = int(40 + 180 * x / max(1, width - 1))
+        draw.rectangle((x, 0, min(width - 1, x + 11), height - 1), fill=(shade, shade, 200))
+    if blur_radius > 0:
+        img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    if dt_original is not None:
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[36867] = dt_original
+        img.save(path, format="JPEG", exif=exif)
+    else:
+        img.save(path, format="JPEG")
+    return path
+
+
+def test_pipeline_runs_stage1_analyzers_and_burst_dedup(tmp_path: Path) -> None:
+    _write_synthetic_jpeg(
+        tmp_path / "burst_a.jpg",
+        (1920, 1200),
+        dt_original="2025:07:10 12:00:00",
+        blur_radius=0.0,
+    )
+    _write_synthetic_jpeg(
+        tmp_path / "burst_b.jpg",
+        (1920, 1200),
+        dt_original="2025:07:10 12:00:10",
+        blur_radius=4.0,
+    )
+    _touch(tmp_path / "corrupt.jpg")
+
+    analyses = PhotoPipeline(classifier=None).analyze_directory(tmp_path)
+    by_rel = {a.photo.rel_path: a for a in analyses}
+
+    burst_a = by_rel["burst_a.jpg"]
+    burst_b = by_rel["burst_b.jpg"]
+    corrupt = by_rel["corrupt.jpg"]
+
+    assert burst_a.exif is not None
+    assert burst_a.exif.captured_at == datetime(2025, 7, 10, 12, 0, 0)
+    assert burst_a.quality is not None
+    assert burst_a.quality.admission_reject is None
+    assert burst_a.quality.sharpness_weight == pytest.approx(1.0)
+    assert burst_a.dhash is not None
+    assert burst_a.error is None
+
+    assert burst_b.quality is not None
+    assert burst_b.quality.sharpness_weight == pytest.approx(0.6)
+    assert burst_a.quality.sharpness > burst_b.quality.sharpness
+    assert burst_a.cluster_id is not None
+    assert burst_a.cluster_id == burst_b.cluster_id
+    assert burst_a.is_cluster_representative is True
+    assert burst_b.is_cluster_representative is False
+
+    assert corrupt.quality is None
+    assert corrupt.dhash is None
+    assert corrupt.error is not None
+
+
+def test_pipeline_skip_stage2_if_rejected(tmp_path: Path) -> None:
+    _write_synthetic_jpeg(tmp_path / "good.jpg", (1920, 1200))
+    _write_synthetic_jpeg(tmp_path / "tiny.jpg", (400, 300))
+    fake = FakeClassifier()
+
+    pipeline = PhotoPipeline(
+        fake,
+        categories=["travel"],
+        admission_config=AdmissionConfig(),
+        skip_stage2_if_rejected=True,
+    )
+    analyses = pipeline.analyze_directory(tmp_path)
+    by_rel = {a.photo.rel_path: a for a in analyses}
+
+    assert by_rel["good.jpg"].classification is not None
+    assert by_rel["tiny.jpg"].quality is not None
+    assert by_rel["tiny.jpg"].quality.admission_reject == "too_small"
+    assert by_rel["tiny.jpg"].classification is None
+    assert [call[0] for call in fake.calls] == ["good.jpg"]
