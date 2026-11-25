@@ -17,12 +17,12 @@ The project solves two connected problems:
 
 ## Design Principles & Hardware Guardrails
 
-- **Runs locally on a 4 GB Raspberry Pi:** Targets **< 1 GB peak RSS** alongside the OS and display stack—pure Pillow for Stage 1 (< 100 MB) and quantized INT8 ONNX CLIP/MobileCLIP via `onnxruntime` for Stage 2 (< 700 MB), with no PyTorch runtime requirement on the Pi.
+- **Runs locally on a 4 GB Raspberry Pi alongside Chromium:** `kitchen-display`'s live Chromium kiosk uses ~400–900 MB RAM, so `photo_app` targets **< 1 GB peak RSS**—pure Pillow for Stage 1 (< 100 MB), image-only INT8 ONNX CLIP/MobileCLIP + precomputed text embeddings for Stage 2 (< 700 MB) with bounded `onnxruntime` threads/arena reading from the 1920 px normalized cache, and zero PyTorch runtime on the Pi.
 - **100% private and offline:** Personal Nextcloud photos never leave the home network for classification.
 - **Non-destructive & read-only on Nextcloud:** Culling produces triage flags, quality scores, and reports—`photo_app` never deletes or mutates original photos in Nextcloud.
-- **Separate classification from frame eligibility:** A receipt or blurry nostalgic photo remains cataloged; curation rules and semantic exclusions simply keep it off the living-room frame.
-- **User overrides beat ML:** Manual/Nextcloud signals (favorites, exclusion lists, path allowlists/denylists) take precedence over automated predictions.
-- **Resumable & incremental by default:** Per-photo fingerprinting, normalized local cache, and SQLite WAL persistence ensure multi-hour backfills survive reboots and only new/changed photos are re-processed (with thermally polite bounded batching on the Pi).
+- **Separate classification from frame eligibility:** A receipt or blurry nostalgic photo remains cataloged; calibrated margin-based exclusions and curation rules keep it off the living-room frame without naive flat-softmax false positives.
+- **User overrides beat ML:** Manual/Nextcloud signals (`user_override` in SQLite, favorites, exclusion lists, path allowlists/denylists) persist across re-runs and take precedence over automated predictions.
+- **Resumable & incremental by default:** Per-photo fingerprinting, normalized 1920 px local cache, and SQLite WAL persistence ensure multi-hour backfills survive reboots and only new/changed photos are re-processed (with thermally polite bounded batching on the Pi).
 - **Clean library + CLI separation:** Core models, analyzers, classifiers, catalog, curator, renderer, and publishers live in reusable Python modules behind typed protocols; the CLI is a thin wrapper.
 
 ## Non-Goals (Keeping Scope Focused)
@@ -50,23 +50,22 @@ Nextcloud Photos (local mount/sync or WebDAV w/ safety guards) [#8]
 
 See [docs/architecture.md](docs/architecture.md) for full architectural decisions, RAM budgets, module boundaries, and testing rules.
 
-## Roadmap
+## Roadmap (Recommended Execution Order)
 
-- **Phase 0 — Foundation & Architecture:**
-  - [#4](https://github.com/GeraldPinkney/photo_app/issues/4) — Repo scaffold, `uv`, `ruff`, `mypy`, GitHub Actions CI, and PR/issue templates *(Done)*
-  - [#1](https://github.com/GeraldPinkney/photo_app/issues/1) — Project vision, architecture decisions, and roadmap *(In Progress)*
-- **Phase 1 — Core Abstractions & v1 CLI:**
-  - [#2](https://github.com/GeraldPinkney/photo_app/issues/2) — Typed domain models, `Classifier` protocol, `pathlib` scanner, pipeline, and fake-classifier unit tests
-  - [#3](https://github.com/GeraldPinkney/photo_app/issues/3) — Thin CLI entrypoint (`photo-app` / `python -m photo_app`) with console summary table
-- **Phase 2 — Stage 1 Fast Local Analyzers:**
-  - [#10](https://github.com/GeraldPinkney/photo_app/issues/10) — EXIF capture metadata, pure-Pillow luma/sharpness/admission/screenshot heuristics, and 64-bit `dHash` Union-Find burst deduplication (plus optional `pillow-heif` for `.heic`)
-- **Phase 3 — Stage 2 Local Visual Classifier:**
-  - [#6](https://github.com/GeraldPinkney/photo_app/issues/6) — Lazy-loaded `onnxruntime` INT8 quantized CLIP/MobileCLIP backend for custom categories, semantic exclusions, scene tags, and embeddings
-- **Phase 4 — Incremental Catalog, Nextcloud Sync, Curation & `kitchen-display` Delivery:**
-  - [#7](https://github.com/GeraldPinkney/photo_app/issues/7) — SQLite WAL incremental catalog, display history, and normalized 1920 px JPEG cache
+- **Phase 0 — Foundation & Architecture *(Done)*:**
+  - [#4](https://github.com/GeraldPinkney/photo_app/issues/4) — Repo scaffold, `uv`, `ruff`, `mypy`, GitHub Actions CI, and PR/issue templates
+  - [#1](https://github.com/GeraldPinkney/photo_app/issues/1) — Project vision, architecture decisions, and roadmap
+- **Phase 1 & 2 — Core Abstractions, Stage 1 Analyzers & v1 CLI:**
+  - [#2](https://github.com/GeraldPinkney/photo_app/issues/2) — Typed domain models (`rel_path` + optional fingerprints, separated categories/exclusions), `Classifier` protocol, `pathlib` scanner, pipeline, and fake-classifier unit tests
+  - [#10](https://github.com/GeraldPinkney/photo_app/issues/10) — Stage 1 fast local analyzers: EXIF capture metadata, pure-Pillow luma/sharpness/admission/screenshot heuristics, and 64-bit `dHash` Union-Find burst deduplication (plus optional `pillow-heif` for `.heic`)
+  - [#3](https://github.com/GeraldPinkney/photo_app/issues/3) — Thin CLI entrypoint (`photo-app` / `python -m photo_app`) outputting a real Stage 1 console summary table + injectable Stage 2 classifier slot
+- **Phase 3 & 4a — Incremental SQLite Catalog & Stage 2 Visual Classifier:**
+  - [#7](https://github.com/GeraldPinkney/photo_app/issues/7) — SQLite WAL incremental catalog (with `user_override` and display history) and normalized 1920 px JPEG cache so backfills are resumable and feed CLIP from cached JPEGs
+  - [#6](https://github.com/GeraldPinkney/photo_app/issues/6) — Lazy-loaded `onnxruntime` INT8 quantized CLIP/MobileCLIP (image-only runtime + cached text embeddings, bounded Pi threads/arena, calibrated margin exclusions, pinned model provenance, and local golden-set prompt calibration)
+- **Phase 4b–4d — Nextcloud Sync, Daily Curation/Rendering & `kitchen-display` Cutover:**
   - [#8](https://github.com/GeraldPinkney/photo_app/issues/8) — Read-only Nextcloud WebDAV photo source adapter with shrinkage/error-rate/lock safety guards
   - [#11](https://github.com/GeraldPinkney/photo_app/issues/11) — Daily Waveshare 10.1" curator (semantic boosts/exclusions, "On This Month", diptychs, deterministic `day_order`) and 1920×1200 slide renderer
-  - [#9](https://github.com/GeraldPinkney/photo_app/issues/9) — `kitchen-display` publisher (`schema: 2` `manifest.json`, local Pi & remote SSH/rsync push, `--dry-run`)
+  - [#9](https://github.com/GeraldPinkney/photo_app/issues/9) — `kitchen-display` publisher (`schema: 2` `manifest.json`, local Pi & remote SSH/rsync push, shadow-mode `--dry-run` diff, and cutover disabling legacy `sync_photos.py` timer)
 - **Future Considerations (Post-Phase 4):**
   - Human-in-the-loop overrides (Nextcloud Favorites/exclude albums and CLI `favorite`/`exclude` commands) and guest-safe path allowlists/denylists.
   - Actionable culling/cleanup reports (duplicate groups, blurry shots, screenshots) for manual Nextcloud hygiene.
@@ -75,7 +74,7 @@ See [docs/architecture.md](docs/architecture.md) for full architectural decision
 
 ## Development Setup
 
-Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
+Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/) (on Raspberry Pi OS Bookworm, which ships Python 3.11 by default, `uv python install 3.12` provisions Python 3.12 automatically).
 
 ```powershell
 # Install / sync dependencies

@@ -5,7 +5,8 @@ This document records the foundational architecture decisions from Issue [#1](ht
 ## Target Environment & Constraints
 
 - **Host hardware:** Raspberry Pi with **4 GB RAM** (ARM64 CPU, no discrete GPU) driving a **Waveshare 10.1" (1920×1200) display**.
-- **Memory & thermal budget:** After the OS and display stack, assume ~2.8–3.2 GB available. `photo_app` targets **< 1 GB peak RSS** during batch runs (Stage 1 < 100 MB, Stage 2 < 700 MB) and supports bounded/single-worker overnight batching so the frame stays responsive and cool.
+- **Memory & thermal budget:** Because `kitchen-display` runs a live Chromium kiosk (~400–900 MB RAM) alongside the OS on the same 4 GB Pi, realistic safe application headroom is **~1.5 GB**. `photo_app` targets **< 1 GB peak RSS** during batch runs (Stage 1 < 100 MB, Stage 2 < 700 MB via image-only INT8 ONNX encoder + precomputed text embeddings, bounded `onnxruntime.SessionOptions` with `intra_op_num_threads=2` and `enable_cpu_mem_arena=False` / bounded arena, reading from the 1920 px normalized cache rather than raw 12–48 MP originals) and supports bounded overnight batching so the frame stays responsive and cool.
+- **Runtime packaging on Pi:** Raspberry Pi OS Bookworm ships Python 3.11 by default (`uv python install 3.12` satisfies `requires-python >= 3.12` cleanly); verify `aarch64` wheel availability for optional `pillow-heif` when enabling `.heic` support.
 - **Photo source:** Personal **Nextcloud** library (permanent system of record), accessed locally via mounted/synced folder first and via a read-only Nextcloud WebDAV adapter in Phase 4b ([#8](https://github.com/GeraldPinkney/photo_app/issues/8)).
 - **Display consumer:** `kitchen-display` serving `~/.local/share/kitchen-display/` on `:8788`, where `kiosk/photo.html` consumes `photos/manifest.json` (`schema: 2`) and 1920×1200 progressive JPEGs.
 - **Privacy & connectivity:** **100% local/offline** classification—personal photos are not uploaded to cloud vision APIs.
@@ -25,7 +26,8 @@ To support all four classification goals (EXIF metadata, quality/culling triage,
    - Stage 1 runs first so unusable shots, screenshots, and burst duplicates can be flagged before invoking visual ML.
 2. **Stage 2 — Pluggable Visual Classifier (< 700 MB RAM) ([#6](https://github.com/GeraldPinkney/photo_app/issues/6)):**
    - **Primary ML backend (`classifiers/onnx_clip.py`):** Quantized INT8 **CLIP / MobileCLIP** executed via **`onnxruntime`** (no PyTorch runtime required on the Raspberry Pi).
-   - Provides zero-shot scoring against user-defined categories (`family`, `travel`, `pets`, `landscape`), semantic exclusion labels (`receipt`, `document`, `screenshot`, `clutter`), open-vocabulary scene tags, and optional visual embeddings for diversity scoring.
+   - **Image-only runtime & pinned provenance:** Pre-computes and caches prompt text embeddings (JSON/`.npy`) so daily Pi runs only load the quantized INT8 image encoder (roughly halving RAM and avoiding runtime tokenizer bloat). Model artifacts live in gitignored `models/` with pinned URLs + SHA-256 checksums.
+   - **Calibrated scoring (no naive flat softmax):** Separates positive category/scene scoring (`family`, `travel`, `pets`, `landscape`) from exclusion detection (`receipt`, `document`, `screenshot`, `clutter`) using multi-prompt ensembles and cosine-similarity / positive-vs-negative margin thresholds, plus optional visual embeddings for diversity scoring.
    - Encapsulated behind a typed `Classifier` protocol (`classifiers/base.py`) so unit tests run with in-memory fakes (zero weight downloads) and alternative backends remain swappable without changing core modules or CLI.
 
 ### 2. User Interface
@@ -34,9 +36,9 @@ To support all four classification goals (EXIF metadata, quality/culling triage,
 
 ### 3. Output Format, Incremental Catalog & `kitchen-display` Delivery
 - **v1 CLI output ([#3](https://github.com/GeraldPinkney/photo_app/issues/3)):** Structured **console summary table** showing scanned photos, predicted categories/tags, scores, and summary counts.
-- **Incremental catalog & normalized cache ([#7](https://github.com/GeraldPinkney/photo_app/issues/7)):** Local **SQLite (WAL mode)** catalog (`catalog.py`) paired with a 1920 px normalized JPEG cache (collision-resistant `sha1[:10]-stem.jpg` naming, O(1) SOI/EOI integrity checks, atomic writes, path-traversal-safe pruning). Persists fingerprints (`etag`, `mtime`, `size`, schema/model versions), Stage 1 & Stage 2 results, and frame display history (`last_shown_at`, `show_count`) so large libraries backfill resumable/incrementally.
+- **Incremental catalog & normalized cache ([#7](https://github.com/GeraldPinkney/photo_app/issues/7)):** Local **SQLite (WAL mode)** catalog (`catalog.py`) paired with a 1920 px normalized JPEG cache (collision-resistant `sha1[:10]-stem.jpg` naming, O(1) SOI/EOI integrity checks, atomic writes, path-traversal-safe pruning). Persists fingerprints (`etag`, `mtime`, `size`, schema/model versions), Stage 1 & Stage 2 results, explicit human overrides (`user_override`: `NULL | 'favorite' | 'exclude'`, surviving re-analysis), and frame display history (`last_shown_at`, `show_count`) so large libraries backfill resumably and feed CLIP from 1920 px cached JPEGs.
 - **Daily curation & 1920×1200 rendering ([#11](https://github.com/GeraldPinkney/photo_app/issues/11)):** Combines multi-factor scoring (recency half-life, exposure curve, "On This Month" anniversary boost, `RECENT_RESERVE`, day/month ceilings), Stage 2 semantic exclusions & category boosts, portrait diptych pairing (`956+8+956`), deterministic date-seeded `day_order()` with burst separation, head-safe `cover()`, blurred `backdrop()`, gradient-scrim captions, content-addressed `render_key()`, and atomic progressive 4:2:0 JPEGs under 1.2 MB.
-- **`kitchen-display` publisher ([#9](https://github.com/GeraldPinkney/photo_app/issues/9)):** Emits a drop-in `schema: 2` `manifest.json` consumed by `kitchen-display/kiosk/photo.html` with zero kiosk changes, supporting **local Pi publish** and **remote SSH/rsync push** (slides uploaded first → atomic `manifest.json` swap → safe stale pruning, plus `--dry-run`).
+- **`kitchen-display` publisher ([#9](https://github.com/GeraldPinkney/photo_app/issues/9)):** Emits a drop-in `schema: 2` `manifest.json` consumed by `kitchen-display/kiosk/photo.html` with zero kiosk changes, supporting **local Pi publish** and **remote SSH/rsync push** (slides uploaded first → atomic `manifest.json` swap → safe stale pruning), `--output-dir` staging, `--dry-run` diff against an existing manifest, and explicit cutover disabling `kitchen-display`'s legacy `tools/sync_photos.py` timer so two writers never race on `~/.local/share/kitchen-display/photos/`.
 
 ### 4. Separation of Classification, Eligibility & User Overrides
 - **Library classification != frame eligibility:** Every photo is classified and cataloged; curation rules and semantic exclusions determine whether it is eligible for the daily display.
@@ -92,7 +94,16 @@ All application code lives under `src/photo_app/`:
 
 ---
 
+## Recommended Implementation Order
+
+To get useful output early and avoid rework or unresumable backfills, implement the phases in this order:
+
+`#2` (models/scanner/protocols with `rel_path` & optional fingerprints) → `#10` (Stage 1 real Pillow analyzers) → `#3` (CLI console table wired to real Stage 1 + injectable Stage 2) → `#7` (SQLite WAL catalog, `user_override`, 1920 px cache) → `#6` (Stage 2 ONNX CLIP reading from 1920 px cache + golden-set calibration) → `#8` (Nextcloud WebDAV source) → `#11` (daily curator & 1920×1200 renderer) → `#9` (`kitchen-display` publisher & cutover).
+
+---
+
 ## Testing Strategy
 
 - **Default test suite (`uv run pytest`):** Runs 100% offline in seconds using synthetic images generated programmatically in memory or `tmp_path`, fake `Classifier` / mocked ONNX sessions, mocked HTTP/WebDAV fixtures, and injected command runners for SSH/rsync tests.
 - **Model-backed / live tests (Phase 3+):** Any test requiring real ONNX weights or live Nextcloud/SSH access must be explicitly marked/opt-in (e.g., `@pytest.mark.slow` / `@pytest.mark.onnx`) so default TDD runs and GitHub Actions CI remain fast and deterministic.
+- **Local prompt & threshold calibration (Phase 3+):** Maintain a local, gitignored golden set (~50–100 personal photos with expected keep/exclude/category labels) and run the calibration helper from [#6](https://github.com/GeraldPinkney/photo_app/issues/6) to measure precision/recall before publishing semantic exclusions to the live frame.
