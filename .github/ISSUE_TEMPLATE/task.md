@@ -19,7 +19,8 @@ assignees: ""
 ## Acceptance Criteria
 - [ ] <!-- Concrete, verifiable condition 1 -->
 - [ ] <!-- Concrete, verifiable condition 2 -->
-- [ ] Tests added/updated following TDD (`uv run pytest` passes)
+- [ ] Tests added/updated following TDD (`uv run pytest` passes; mark N/A for docs/config-only tasks)
+- [ ] Type checks pass (`uv run mypy src tests`)
 - [ ] Lint and format checks pass (`uv run ruff check .` & `uv run ruff format --check .`)
 
 ## Test / Verification Notes
