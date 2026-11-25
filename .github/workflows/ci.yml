@@ -6,15 +6,21 @@ on:
   pull_request:
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  matrix-check:
+    name: check (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -33,5 +39,77 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy src tests
 
-      - name: Tests (pytest)
-        run: uv run pytest
+      - name: Tests & coverage (pytest)
+        run: uv run pytest -v --junitxml=pytest-report.xml --cov=photo_app --cov-report=term-missing --cov-report=xml:coverage.xml
+
+      - name: Publish test & coverage summary
+        if: always()
+        shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_PY: ${{ matrix.python-version }}
+        run: |
+          uv run python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          lines = [f"### {os.environ['MATRIX_OS']} — Python {os.environ['MATRIX_PY']}", ""]
+
+          junit = Path("pytest-report.xml")
+          if junit.is_file():
+              root = ET.parse(junit).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+              tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              elapsed = sum(float(s.attrib.get("time", 0.0)) for s in suites)
+              passed = tests - failures - errors - skipped
+              lines.extend(
+                  [
+                      "| Passed | Failed | Errors | Skipped | Total | Time |",
+                      "| ---: | ---: | ---: | ---: | ---: | ---: |",
+                      f"| {passed} | {failures} | {errors} | {skipped} | {tests} | {elapsed:.2f}s |",
+                      "",
+                  ]
+              )
+          else:
+              lines.append("_No pytest JUnit report produced (an earlier step may have failed)._\n")
+
+          cov = Path("coverage.xml")
+          if cov.is_file():
+              cov_root = ET.parse(cov).getroot()
+              total_rate = float(cov_root.attrib.get("line-rate", 0.0)) * 100.0
+              lines.append(f"**Line coverage:** `{total_rate:.1f}%`")
+              lines.append("")
+              lines.append("| Module | Coverage |")
+              lines.append("| :--- | ---: |")
+              for cls in sorted(cov_root.findall(".//class"), key=lambda c: c.attrib.get("filename", "")):
+                  filename = cls.attrib.get("filename", "")
+                  rate = float(cls.attrib.get("line-rate", 0.0)) * 100.0
+                  lines.append(f"| `{filename}` | {rate:.1f}% |")
+              lines.append("")
+
+          with Path(summary_path).open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    needs: [matrix-check]
+    if: always()
+    steps:
+      - name: Verify matrix checks passed
+        shell: bash
+        run: |
+          if [ "${{ needs.matrix-check.result }}" != "success" ]; then
+            echo "Matrix checks did not succeed (result: ${{ needs.matrix-check.result }})"
+            exit 1
+          fi
+          echo "All matrix checks succeeded."
