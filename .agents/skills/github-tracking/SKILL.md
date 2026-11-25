@@ -40,10 +40,15 @@ gh project item-list 5 --owner GeraldPinkney
 ### 2. Create an Issue and Add It to the Board
 Structure the issue body using the sections in `.github/ISSUE_TEMPLATE/task.md` (`Context`, `In Scope`, `Out of Scope`, `Acceptance Criteria`, `Test / Verification Notes`).
 
+> **PowerShell quoting rule:** Always pipe multiline issue/PR/comment bodies via stdin using `--body-file -` instead of `--body $var`, because literal double quotes (e.g. `10.1"`) break PowerShell native argument parsing.
+
 ```powershell
-gh issue create --title "<concise title>" --body "<body following .github/ISSUE_TEMPLATE/task.md>"
-gh project item-add 5 --owner GeraldPinkney --url <ISSUE_URL>
-gh project item-edit 5 --owner GeraldPinkney --url <ISSUE_URL> --field "Status" --value "Todo"
+$body = @'
+<body following .github/ISSUE_TEMPLATE/task.md>
+'@
+$issueUrl = $body | gh issue create --title "<concise title>" --body-file -
+gh project item-add 5 --owner GeraldPinkney --url $issueUrl
+gh project item-edit 5 --owner GeraldPinkney --url $issueUrl --field "Status" --value "Todo"
 ```
 
 ### 3. Start Work on an Issue
@@ -57,22 +62,39 @@ gh project item-edit 5 --owner GeraldPinkney --url <ISSUE_URL> --field "Status" 
    ```
 3. Create a dedicated git branch (e.g., `git checkout -b issue-<ISSUE_NUMBER>-short-slug`).
 
-### 4. Finish Work on an Issue
-1. Verify lint, format, type checks, and tests pass:
+### 4. Finish & Ship Work on an Issue (After User Approval)
+1. Verify lint, format, type checks, and tests pass locally:
    ```powershell
    uv run ruff check .
    uv run ruff format --check .
    uv run mypy src tests
    uv run pytest
    ```
-2. Summarize what changed and reference the issue (`Closes #<ISSUE_NUMBER>`) in the commit/PR or comment:
+2. Push the branch and open a PR following `.github/PULL_REQUEST_TEMPLATE.md` (`Closes #<ISSUE_NUMBER>`):
    ```powershell
-   gh issue comment <ISSUE_NUMBER> --body "<summary of changes & verification>"
+   git push -u origin <BRANCH_NAME>
+   $prBody = @'
+   ## Linked Issue
+   Closes #<ISSUE_NUMBER>
+   ...
+   '@
+   $prBody | gh pr create --base main --head <BRANCH_NAME> --title "<conventional commit title>" --body-file -
    ```
-3. Close the issue (or merge a PR that closes it) and move the board item to **Done**:
+3. Wait for GitHub Actions CI to pass:
    ```powershell
-   gh issue close <ISSUE_NUMBER>
+   gh pr checks <PR_NUMBER> --watch --fail-fast
+   ```
+4. Rebase-merge the PR, delete the branch, post a concise summary comment, and move the board item to **Done**:
+   ```powershell
+   gh pr merge <PR_NUMBER> --rebase --delete-branch
+   "Merged via #<PR_NUMBER> (CI passed). <concise summary>" | gh issue comment <ISSUE_NUMBER> --body-file -
    gh project item-edit 5 --owner GeraldPinkney --url <ISSUE_URL> --field "Status" --value "Done"
+   ```
+5. Verify the issue is `CLOSED` and local `main` is clean:
+   ```powershell
+   gh issue view <ISSUE_NUMBER> --json number,state,title
+   git status --short
+   git branch
    ```
 
 ## Guardrails
