@@ -6,10 +6,13 @@ dist/
 build/
 *.egg-info/
 
-# Tool caches
+# Tool caches & reports
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
+coverage.xml
+pytest-report.xml
 
 # Local data, models, and secrets
 .env
