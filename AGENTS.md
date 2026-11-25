@@ -6,7 +6,12 @@
 ## Project Layout
 - `src/photo_app/` — Application source code (keep CLI/UI separate from classification logic).
 - `tests/` — `pytest` unit and integration tests.
+- `docs/architecture.md` — Recorded architecture decisions, 4 GB Raspberry Pi constraints, and target module boundaries.
 - `.agents/skills/` — On-demand project workflows (e.g., `github-tracking`).
+
+## Architecture Boundaries
+- `photo_app` is a local-first Python library + CLI designed for a 4 GB Raspberry Pi (Nextcloud library -> Stage 1 pure-Pillow EXIF/quality/dHash analyzers + Stage 2 quantized ONNX CLIP classifier -> SQLite WAL catalog -> daily Waveshare 10.1" 1920x1200 curator/renderer -> `kitchen-display` schema-2 publisher).
+- Keep `models.py` free of ML/UI/storage imports, keep core modules (`models`, `scanner`, `analyzers`, `classifiers`, `pipeline`, `catalog`, `sources`, `curator`, `renderer`, `publishers`) completely independent of `cli.py`, and lazy-load heavy/optional runtime dependencies (such as `onnxruntime` and `pillow-heif`) behind protocols. See `docs/architecture.md` for details.
 
 ## Commands
 - Install / sync dependencies: `uv sync`
