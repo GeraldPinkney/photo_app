@@ -38,36 +38,41 @@ gh project item-list 5 --owner GeraldPinkney
 ```
 
 ### 2. Create an Issue and Add It to the Board
-```bash
-gh issue create --title "<concise title>" --body "<acceptance criteria & context>"
+Structure the issue body using the sections in `.github/ISSUE_TEMPLATE/task.md` (`Context`, `In Scope`, `Out of Scope`, `Acceptance Criteria`, `Test / Verification Notes`).
+
+```powershell
+gh issue create --title "<concise title>" --body "<body following .github/ISSUE_TEMPLATE/task.md>"
 gh project item-add 5 --owner GeraldPinkney --url <ISSUE_URL>
-gh project item-edit 5 --owner GeraldPinkney \
-  --url <ISSUE_URL> --field "Status" --value "Todo"
+gh project item-edit 5 --owner GeraldPinkney --url <ISSUE_URL> --field "Status" --value "Todo"
 ```
 
 ### 3. Start Work on an Issue
 1. Read the full issue details and comments:
-   ```bash
+   ```powershell
    gh issue view <ISSUE_NUMBER>
    ```
 2. Move the board item to **In Progress**:
-   ```bash
-   gh project item-edit 5 --owner GeraldPinkney \
-     --url <ISSUE_URL> --field "Status" --value "In Progress"
+   ```powershell
+   gh project item-edit 5 --owner GeraldPinkney --url <ISSUE_URL> --field "Status" --value "In Progress"
    ```
 3. Create a dedicated git branch (e.g., `git checkout -b issue-<ISSUE_NUMBER>-short-slug`).
 
 ### 4. Finish Work on an Issue
-1. Verify tests and lint pass (`uv run ruff check . && uv run ruff format --check . && uv run pytest`).
+1. Verify lint, format, type checks, and tests pass:
+   ```powershell
+   uv run ruff check .
+   uv run ruff format --check .
+   uv run mypy src tests
+   uv run pytest
+   ```
 2. Summarize what changed and reference the issue (`Closes #<ISSUE_NUMBER>`) in the commit/PR or comment:
-   ```bash
+   ```powershell
    gh issue comment <ISSUE_NUMBER> --body "<summary of changes & verification>"
    ```
 3. Close the issue (or merge a PR that closes it) and move the board item to **Done**:
-   ```bash
+   ```powershell
    gh issue close <ISSUE_NUMBER>
-   gh project item-edit 5 --owner GeraldPinkney \
-     --url <ISSUE_URL> --field "Status" --value "Done"
+   gh project item-edit 5 --owner GeraldPinkney --url <ISSUE_URL> --field "Status" --value "Done"
    ```
 
 ## Guardrails
