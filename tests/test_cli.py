@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import ast
+import io
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw, ImageFilter
+
+from photo_app.cli import format_summary_table, parse_csv_labels, run_cli
+from photo_app.models import ClassificationResult, Photo
+
+
+class _FakeClassifier:
+    """In-memory fake Stage 2 classifier for offline CLI tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = []
+
+    @property
+    def model_version(self) -> str:
+        return "fake-cli-v1"
+
+    def classify(
+        self,
+        photo: Photo,
+        *,
+        categories: Sequence[str] = (),
+        tags: Sequence[str] = (),
+        exclusions: Sequence[str] = (),
+    ) -> ClassificationResult:
+        cats = tuple(categories)
+        tag_t = tuple(tags)
+        excs = tuple(exclusions)
+        self.calls.append((photo.rel_path, cats, tag_t, excs))
+
+        if "receipt" in photo.rel_path.lower() and "receipt" in excs:
+            return ClassificationResult(
+                categories=(),
+                tags=(),
+                scores={},
+                exclusions=("receipt",),
+                exclusion_scores={"receipt": 0.92},
+                model_version=self.model_version,
+            )
+
+        top = cats[0] if cats else "uncategorized"
+        return ClassificationResult(
+            categories=(top,),
+            tags=(tag_t[0],) if tag_t else (),
+            scores={top: 0.88},
+            exclusions=(),
+            exclusion_scores={},
+            model_version=self.model_version,
+        )
+
+
+def _write_jpeg(
+    path: Path,
+    size: tuple[int, int] = (1920, 1200),
+    *,
+    dt_original: str | None = None,
+    blur_radius: float = 0.0,
+    flip: bool = False,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", size, color=(70, 110, 150))
+    draw = ImageDraw.Draw(img)
+    width, height = size
+    for x in range(0, width, 24):
+        shade = int(40 + 180 * x / max(1, width - 1))
+        if flip:
+            shade = 255 - shade
+        draw.rectangle((x, 0, min(width - 1, x + 11), height - 1), fill=(shade, shade, 210))
+    if blur_radius > 0:
+        img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    if dt_original is not None:
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[36867] = dt_original
+        img.save(path, format="JPEG", exif=exif)
+    else:
+        img.save(path, format="JPEG")
+    return path
+
+
+def _find_photo_app_script() -> Path:
+    scripts_dir = Path(sys.executable).parent
+    for name in ("photo-app", "photo-app.exe"):
+        candidate = scripts_dir / name
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("photo-app")
+    if found:
+        return Path(found)
+    pytest.fail("photo-app console script not installed in active environment")
+
+
+def test_parse_csv_labels_handles_commas_whitespace_and_duplicates() -> None:
+    assert parse_csv_labels(None) == ()
+    assert parse_csv_labels(["family, travel , pets", "travel,  "]) == (
+        "family",
+        "travel",
+        "pets",
+    )
+
+
+def test_cli_stage1_valid_directory_renders_summary_table(tmp_path: Path) -> None:
+    _write_jpeg(
+        tmp_path / "burst_a.jpg",
+        (1920, 1200),
+        dt_original="2025:07:10 12:00:00",
+        blur_radius=0.0,
+    )
+    _write_jpeg(
+        tmp_path / "burst_b.jpg",
+        (1920, 1200),
+        dt_original="2025:07:10 12:00:10",
+        blur_radius=4.0,
+    )
+    _write_jpeg(tmp_path / "tiny.jpg", (400, 300))
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    exit_code = run_cli([str(tmp_path)], stdout=stdout, stderr=stderr)
+
+    output = stdout.getvalue()
+    assert exit_code == 0
+    assert stderr.getvalue() == ""
+    assert "Photo" in output
+    assert "Captured" in output
+    assert "burst_a.jpg" in output
+    assert "burst_b.jpg" in output
+    assert "tiny.jpg" in output
+    assert "2025-07-10 12:00" in output
+    assert "reject:too_small" in output
+    assert "Summary: 3 photos | 2 admitted | 1 rejected (too_small=1)" in output
+    assert "Classification" not in output  # Stage 2 not configured
+
+
+def test_cli_with_injected_classifier_and_flags(tmp_path: Path) -> None:
+    _write_jpeg(tmp_path / "beach.jpg", (1920, 1200))
+    _write_jpeg(tmp_path / "receipt.jpg", (1920, 1200), flip=True)
+    _write_jpeg(tmp_path / "tiny.jpg", (400, 300))
+    fake = _FakeClassifier()
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    exit_code = run_cli(
+        [
+            str(tmp_path),
+            "--labels",
+            "travel,family",
+            "--tags",
+            "outdoor,sunny",
+            "--exclusions",
+            "receipt,document",
+            "--skip-rejected",
+        ],
+        classifier=fake,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    output = stdout.getvalue()
+    assert exit_code == 0
+    assert stderr.getvalue() == ""
+    assert "Classification" in output
+    assert "travel (0.88)" in output
+    assert "EXCLUDED: receipt (0.92)" in output
+    assert "2 classified, 1 excluded" in output
+    assert [call[0] for call in fake.calls] == ["beach.jpg", "receipt.jpg"]
+    assert fake.calls[0][1] == ("travel", "family")
+    assert fake.calls[0][2] == ("outdoor", "sunny")
+    assert fake.calls[0][3] == ("receipt", "document")
+
+
+def test_cli_no_recursive_skips_nested_photos(tmp_path: Path) -> None:
+    _write_jpeg(tmp_path / "top.jpg", (1920, 1200))
+    _write_jpeg(tmp_path / "nested" / "deep.jpg", (1920, 1200))
+
+    stdout = io.StringIO()
+    exit_code = run_cli([str(tmp_path), "--no-recursive"], stdout=stdout, stderr=io.StringIO())
+
+    output = stdout.getvalue()
+    assert exit_code == 0
+    assert "top.jpg" in output
+    assert "nested/deep.jpg" not in output
+    assert "Summary: 1 photos" in output
+
+
+def test_cli_empty_directory_exits_zero_with_friendly_message(tmp_path: Path) -> None:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    exit_code = run_cli([str(tmp_path)], stdout=stdout, stderr=stderr)
+
+    assert exit_code == 0
+    assert stderr.getvalue() == ""
+    assert "No supported photos found" in stdout.getvalue()
+
+
+def test_cli_invalid_paths_return_nonzero_and_write_stderr(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist"
+    out_missing = io.StringIO()
+    err_missing = io.StringIO()
+    code_missing = run_cli([str(missing)], stdout=out_missing, stderr=err_missing)
+
+    assert code_missing != 0
+    assert out_missing.getvalue() == ""
+    assert "not found" in err_missing.getvalue().lower()
+
+    file_path = _write_jpeg(tmp_path / "single.jpg", (1920, 1200))
+    out_file = io.StringIO()
+    err_file = io.StringIO()
+    code_file = run_cli([str(file_path)], stdout=out_file, stderr=err_file)
+
+    assert code_file != 0
+    assert out_file.getvalue() == ""
+    assert "not a directory" in err_file.getvalue().lower()
+
+
+def test_format_summary_table_empty_returns_empty_string() -> None:
+    assert format_summary_table([]) == ""
+
+
+def test_subprocess_module_and_console_script_entrypoints(tmp_path: Path) -> None:
+    _write_jpeg(tmp_path / "ok.jpg", (1920, 1200), dt_original="2025:06:15 08:30:00")
+
+    mod_proc = subprocess.run(
+        [sys.executable, "-m", "photo_app", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mod_proc.returncode == 0
+    assert "ok.jpg" in mod_proc.stdout
+    assert mod_proc.stderr == ""
+
+    script_path = _find_photo_app_script()
+    cli_proc = subprocess.run(
+        [str(script_path), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_proc.returncode == 0
+    assert "ok.jpg" in cli_proc.stdout
+    assert cli_proc.stderr == ""
+
+    bad_proc = subprocess.run(
+        [str(script_path), str(tmp_path / "missing_dir")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+    assert bad_proc.stderr.strip() != ""
+
+
+def test_core_modules_never_import_cli() -> None:
+    src_root = Path(__file__).resolve().parents[1] / "src" / "photo_app"
+    for py_file in sorted(src_root.rglob("*.py")):
+        if py_file.name in ("cli.py", "__main__.py"):
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "cli" and not alias.name.startswith("photo_app.cli"), (
+                        f"{py_file} must not import {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module == "cli" or module.startswith("photo_app.cli"):
+                    pytest.fail(f"{py_file} must not import from {module}")
+                for alias in node.names:
+                    if alias.name == "cli":
+                        pytest.fail(f"{py_file} must not import cli")
