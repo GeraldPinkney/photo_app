@@ -24,7 +24,7 @@
 - Use type hints on all public functions, methods, and data structures (enforced by `mypy`).
 - Prefer `pathlib.Path` over `os.path` for filesystem paths.
 - Keep model loading and inference behind a clean interface so classifiers can be tested with fakes/mocks without downloading model weights.
-- Do not commit large sample images, model weights, or `.env` files. In tests, generate tiny synthetic images programmatically (in memory or `tmp_path`) rather than committing binary image fixtures.
+- Do not commit large sample images, model weights, or `.env` files. In `tests/`, generate tiny synthetic images programmatically (in memory or `tmp_path`) rather than committing binary image fixtures. When a local gitignored `data/sample_photos/` directory exists, it may be used for read-only manual smoke checks or local threshold calibration only.
 
 ## Task Tracking
 - Work is tracked in GitHub Issues and a GitHub Project board.
@@ -41,6 +41,7 @@
   4. Never skip, weaken, or delete existing tests to force a passing suite without explicit user approval.
   *(For docs-, config-, or CI-only tasks with no runtime behavior changes, mark TDD N/A while still running all verification checks.)*
 - **Local commits:** Commit verified changes locally on the issue branch using Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`, `test:`, `refactor:`) before handoff so the git working tree is clean and reviewable.
+- **PR & merge convention:** Once approved, open a PR linked via `Closes #<N>`, wait for GitHub Actions CI (`check`) to pass, and merge with `--rebase --delete-branch`.
 - **Approval gates:** Ask before adding new dependencies, changing public APIs/architecture, deleting files or data, pushing branches, opening/merging PRs, or closing issues.
 
 ## Definition of Done
