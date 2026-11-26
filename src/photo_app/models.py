@@ -9,6 +9,8 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 RejectReason = Literal["too_small", "aspect", "screenshot"]
+AdmissionStatus = Literal["admitted", "rejected", "error"]
+UserOverride = Literal["favorite", "exclude"]
 
 
 @dataclass(frozen=True, slots=True)
