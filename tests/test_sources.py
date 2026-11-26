@@ -1,0 +1,448 @@
+"""Unit tests for photo sources, Nextcloud WebDAV adapter, and sync safety guards."""
+
+from __future__ import annotations
+
+import ast
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+from PIL import Image
+
+from photo_app.sources import (
+    ErrorRateGuardError,
+    LocalFolderSource,
+    NextcloudConfig,
+    NextcloudWebDAVSource,
+    PhotoSource,
+    ShrinkageGuardError,
+    SourcePhoto,
+    SyncError,
+    acquire_sync_lock,
+    check_error_rate_guard,
+    check_shrinkage_guard,
+    format_utc_log,
+    load_env_file,
+    utc_timestamp,
+)
+
+_ROOT_PROPFIND_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:getetag>"root-etag"</d:getetag>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/Vacation%202026/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:getetag>"vac-etag"</d:getetag>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/garden.jpg</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getcontentlanguage/>
+      </d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"garden-1"</d:getetag>
+        <d:getlastmodified>Mon, 01 Jun 2026 10:00:00 GMT</d:getlastmodified>
+        <d:getcontentlength>1024</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/IMG_0001.HEIC</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"heic-1"</d:getetag>
+        <d:getlastmodified>Mon, 01 Jun 2026 10:05:00 GMT</d:getlastmodified>
+        <d:getcontentlength>2048</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/notes.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"txt-1"</d:getetag>
+        <d:getlastmodified>Mon, 01 Jun 2026 10:06:00 GMT</d:getlastmodified>
+        <d:getcontentlength>42</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>
+"""
+
+_SUBDIR_PROPFIND_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/Vacation%202026/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/Vacation%202026/caf%C3%A9.png</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"cafe-1"</d:getetag>
+        <d:getlastmodified>Tue, 02 Jun 2026 12:30:00 GMT</d:getlastmodified>
+        <d:getcontentlength>4096</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>
+"""
+
+
+def _make_config(
+    *,
+    base_url: str = "https://cloud.example.com/remote.php/dav/files/kiosk/Photos/",
+    include_heic: bool = False,
+) -> NextcloudConfig:
+    return NextcloudConfig(
+        base_url=base_url,
+        username="kiosk",
+        app_password="secret-app-password",
+        include_heic=include_heic,
+    )
+
+
+def test_nextcloud_propfind_nested_collections_url_decoding_and_heic_toggle() -> None:
+    seen_methods: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_methods.append(request.method)
+        assert request.method == "PROPFIND"
+        assert request.headers.get("Depth") == "1"
+        if request.url.raw_path.endswith(b"/Photos/"):
+            return httpx.Response(207, content=_ROOT_PROPFIND_XML)
+        if request.url.raw_path.endswith(b"/Photos/Vacation%202026/"):
+            return httpx.Response(207, content=_SUBDIR_PROPFIND_XML)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+
+    # 1. Default include_heic=False skips .heic and records skipped_heic=1
+    with httpx.Client(transport=transport) as client:
+        source = NextcloudWebDAVSource(_make_config(include_heic=False), client=client)
+        assert isinstance(source, PhotoSource)
+        listing = source.list_photos()
+
+    assert seen_methods == ["PROPFIND", "PROPFIND"]
+    assert listing.skipped_heic == 1
+    assert [p.rel_path for p in listing.photos] == [
+        "Vacation 2026/café.png",
+        "garden.jpg",
+    ]
+    garden = listing.photos[1]
+    assert garden.fingerprint.etag == '"garden-1"'
+    assert garden.fingerprint.size == 1024
+    assert garden.fingerprint.mtime == pytest.approx(
+        datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC).timestamp()
+    )
+    assert garden.url == "https://cloud.example.com/remote.php/dav/files/kiosk/Photos/garden.jpg"
+
+    # 2. include_heic=True includes IMG_0001.HEIC and sets skipped_heic=0
+    with httpx.Client(transport=transport) as client:
+        source_heic = NextcloudWebDAVSource(_make_config(include_heic=True), client=client)
+        listing_heic = source_heic.list_photos()
+
+    assert listing_heic.skipped_heic == 0
+    assert [p.rel_path for p in listing_heic.photos] == [
+        "IMG_0001.HEIC",
+        "Vacation 2026/café.png",
+        "garden.jpg",
+    ]
+
+
+def test_nextcloud_handles_reverse_proxy_href_prefix_and_invalid_xml() -> None:
+    proxied_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+    <d:multistatus xmlns:d="DAV:">
+      <d:response>
+        <d:href>/nextcloud/remote.php/dav/files/kiosk/Photos/</d:href>
+        <d:propstat>
+          <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+          <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+      </d:response>
+      <d:response>
+        <d:href>/nextcloud/remote.php/dav/files/kiosk/Photos/2026/sunset.jpg</d:href>
+        <d:propstat>
+          <d:prop>
+            <d:resourcetype/>
+            <d:getetag>"sun-1"</d:getetag>
+            <d:getcontentlength>512</d:getcontentlength>
+          </d:prop>
+          <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+      </d:response>
+    </d:multistatus>
+    """
+
+    def _proxy_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(207, content=proxied_xml)
+
+    with httpx.Client(transport=httpx.MockTransport(_proxy_handler)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        listing = source.list_photos()
+
+    assert [p.rel_path for p in listing.photos] == ["2026/sunset.jpg"]
+    assert listing.photos[0].fingerprint.etag == '"sun-1"'
+
+    # Invalid XML raises SyncError immediately without retrying
+    attempts = 0
+
+    def _bad_xml_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(207, content=b"<d:multistatus><broken")
+
+    sleeps: list[float] = []
+    with httpx.Client(transport=httpx.MockTransport(_bad_xml_handler)) as client:
+        bad_source = NextcloudWebDAVSource(_make_config(), client=client, sleep=sleeps.append)
+        with pytest.raises(SyncError, match="invalid WebDAV XML"):
+            bad_source.list_photos()
+    assert attempts == 1
+    assert sleeps == []
+
+
+def test_propfind_retries_transient_timeout_with_backoff_and_utc_logs() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+    logs: list[str] = []
+
+    def _flaky_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        if request.url.path.endswith("/Photos/"):
+            return httpx.Response(207, content=_ROOT_PROPFIND_XML)
+        return httpx.Response(207, content=_SUBDIR_PROPFIND_XML)
+
+    with httpx.Client(transport=httpx.MockTransport(_flaky_handler)) as client:
+        source = NextcloudWebDAVSource(
+            _make_config(),
+            client=client,
+            sleep=sleeps.append,
+            log=logs.append,
+        )
+        listing = source.list_photos()
+
+    assert len(listing.photos) == 2
+    assert attempts == 3  # attempt 1 timeout + attempt 2 root OK + subdir OK
+    assert sleeps == [5.0]
+    assert len(logs) == 1
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[WARNING\]", logs[0])
+    assert "retrying" in logs[0].lower()
+
+
+def test_propfind_fails_cleanly_after_three_consecutive_timeouts() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+    logs: list[str] = []
+
+    def _always_timeout(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ConnectTimeout("host unreachable", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_always_timeout)) as client:
+        source = NextcloudWebDAVSource(
+            _make_config(),
+            client=client,
+            sleep=sleeps.append,
+            log=logs.append,
+        )
+        with pytest.raises(SyncError, match="3 attempts"):
+            source.list_photos()
+
+    assert attempts == 3
+    assert sleeps == [5.0, 20.0]
+    assert len(logs) == 2
+
+
+@pytest.mark.parametrize("status_code", [401, 404, 500, 507])
+def test_propfind_http_errors_fail_immediately_without_retry(status_code: int) -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _http_error(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(status_code)
+
+    with httpx.Client(transport=httpx.MockTransport(_http_error)) as client:
+        source = NextcloudWebDAVSource(
+            _make_config(),
+            client=client,
+            sleep=sleeps.append,
+        )
+        with pytest.raises(SyncError, match=f"HTTP {status_code}"):
+            source.list_photos()
+
+    assert attempts == 1
+    assert sleeps == []
+
+
+def test_nextcloud_streaming_download_and_error_handling(tmp_path: Path) -> None:
+    payload = b"\xff\xd8" + (b"x" * 100_000) + b"\xff\xd9"
+
+    def _download_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path.endswith("garden.jpg"):
+            return httpx.Response(200, content=payload)
+        return httpx.Response(404)
+
+    photo_ok = SourcePhoto(
+        rel_path="garden.jpg",
+        fingerprint=NextcloudWebDAVSource.fingerprint_from_meta(
+            etag='"g1"', size=len(payload), mtime=None
+        ),
+        url="https://cloud.example.com/remote.php/dav/files/kiosk/Photos/garden.jpg",
+    )
+    photo_missing = SourcePhoto(
+        rel_path="missing.jpg",
+        fingerprint=NextcloudWebDAVSource.fingerprint_from_meta(etag=None, size=None, mtime=None),
+        url="https://cloud.example.com/remote.php/dav/files/kiosk/Photos/missing.jpg",
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(_download_handler)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        assert source.fetch_bytes(photo_ok) == payload
+
+        dest = tmp_path / "dl.jpg"
+        written = source.download_to_file(photo_ok, dest)
+        assert written == len(payload)
+        assert dest.read_bytes() == payload
+
+        with pytest.raises(SyncError, match="HTTP 404"):
+            source.fetch_bytes(photo_missing)
+
+
+def test_shrinkage_and_error_rate_safety_guards() -> None:
+    # Shrinkage guard: >50% drop aborts; ==50% and prev==0 allowed
+    check_shrinkage_guard(0, 0)
+    check_shrinkage_guard(10, 5)
+    check_shrinkage_guard(10, 10)
+    with pytest.raises(ShrinkageGuardError, match=">50%"):
+        check_shrinkage_guard(10, 4)
+
+    # Error-rate guard: >20% aborts; ==20% and total==0 allowed
+    check_error_rate_guard(0, 0)
+    check_error_rate_guard(2, 10)
+    with pytest.raises(ErrorRateGuardError, match=">20%"):
+        check_error_rate_guard(3, 10)
+
+
+def test_sync_lock_blocks_overlapping_run_and_releases_cleanly(tmp_path: Path) -> None:
+    with acquire_sync_lock(tmp_path) as first_lock:
+        assert first_lock is not None
+        # Second non-blocking acquisition while first holds the lock must not succeed
+        with acquire_sync_lock(tmp_path) as second_lock:
+            assert second_lock is None
+
+    # After release, acquisition succeeds again
+    with acquire_sync_lock(tmp_path) as third_lock:
+        assert third_lock is not None
+
+
+def test_load_env_file_and_config_from_env(tmp_path: Path) -> None:
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "# Comment line\n"
+        "NEXTCLOUD_PHOTO_URL='https://nc.example.com/remote.php/dav/files/u/Photos'\n"
+        'export NEXTCLOUD_PHOTO_USER="alice"\n'
+        "NEXTCLOUD_PHOTO_APP_PASSWORD=app-pass-123\n"
+        "EXISTING_VAR=from_file\n",
+        encoding="utf-8",
+    )
+
+    env: dict[str, str] = {"EXISTING_VAR": "from_env"}
+    load_env_file(env_file, environ=env)
+    assert env["EXISTING_VAR"] == "from_env"
+    assert env["NEXTCLOUD_PHOTO_USER"] == "alice"
+    assert env["NEXTCLOUD_PHOTO_APP_PASSWORD"] == "app-pass-123"
+
+    cfg = NextcloudConfig.from_env(environ=env)
+    assert cfg.base_url == "https://nc.example.com/remote.php/dav/files/u/Photos/"
+    assert cfg.username == "alice"
+    assert cfg.app_password == "app-pass-123"
+
+    # Missing file is silently ignored
+    load_env_file(tmp_path / "does-not-exist", environ=env)
+
+    # Missing required vars raises ValueError
+    with pytest.raises(ValueError, match="NEXTCLOUD_PHOTO_URL"):
+        NextcloudConfig.from_env(environ={})
+
+
+def test_local_folder_source_and_utc_log_formatting(tmp_path: Path) -> None:
+    img_path = tmp_path / "2026" / "pic.jpg"
+    img_path.parent.mkdir(parents=True)
+    img = Image.new("RGB", (32, 24), (10, 20, 30))
+    try:
+        img.save(img_path, format="JPEG")
+    finally:
+        img.close()
+
+    source = LocalFolderSource(tmp_path)
+    assert isinstance(source, PhotoSource)
+    listing = source.list_photos()
+    assert len(listing.photos) == 1
+    assert listing.photos[0].rel_path == "2026/pic.jpg"
+    assert source.fetch_bytes(listing.photos[0]) == img_path.read_bytes()
+
+    ts = utc_timestamp(datetime(2026, 6, 1, 9, 5, 3, tzinfo=UTC))
+    assert ts == "2026-06-01T09:05:03Z"
+    assert (
+        format_utc_log(
+            "PROPFIND failed", level="ERROR", now=datetime(2026, 6, 1, 9, 5, 3, tzinfo=UTC)
+        )
+        == "2026-06-01T09:05:03Z [ERROR] PROPFIND failed"
+    )
+
+
+def test_sources_modules_have_no_cli_or_ml_imports() -> None:
+    sources_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "sources"
+    forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")
+    for py_file in sorted(sources_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not any(
+                        alias.name == f or alias.name.startswith(f"{f}.") for f in forbidden
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not any(
+                    node.module == f or node.module.startswith(f"{f}.") for f in forbidden
+                )
