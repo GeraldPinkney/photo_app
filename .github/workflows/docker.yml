@@ -92,7 +92,8 @@ jobs:
             publish \
             --source-dir /work/lib \
             --catalog-db /work/catalog.db \
-            --output-dir /work/out
+            --output-dir /work/out \
+            --min-slides 1
           test -f "$tmp_dir/out/manifest.json"
 
       - name: Verify linux/arm64 build on PRs (without pushing)
