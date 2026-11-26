@@ -40,6 +40,7 @@ from photo_app.renderer import (
 )
 from photo_app.sources.base import (
     PhotoSource,
+    SkippedCollection,
     SyncLockError,
     acquire_sync_lock,
     check_error_rate_guard,
@@ -284,6 +285,7 @@ class PublishResult:
     actions: tuple[str, ...] = ()
     diff: ManifestDiff | None = None
     guard: DeckGuardDecision | None = None
+    skipped_collections: tuple[SkippedCollection, ...] = ()
 
 
 def _shell_remote_path(remote_dir: str, *parts: str) -> str:
@@ -540,6 +542,7 @@ def publish_local(
     order: Sequence[str],
     origin: str,
     skipped_heic: int = 0,
+    skipped_collections: Sequence[SkippedCollection] = (),
     prior_errors: Sequence[Mapping[str, Any]] = (),
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     include_semantic_fields: bool = True,
@@ -638,7 +641,18 @@ def publish_local(
             item_entry.update(_slide_semantic_fields(slide.names, entries))
         items.append(item_entry)
 
-    all_errors = [dict(e) for e in prior_errors] + render_errors
+    photo_errors = [dict(e) for e in prior_errors] + render_errors
+    skipped_col_tuple = tuple(skipped_collections)
+    collection_errors = [
+        {
+            "collection": sc.collection,
+            "status": sc.status,
+            "error": f"PROPFIND returned HTTP {sc.status}",
+        }
+        for sc in skipped_col_tuple
+    ]
+    all_errors = photo_errors + collection_errors
+
     final_guard = evaluate_deck_guard(
         len(items),
         min_slides=min_slides,
@@ -646,7 +660,7 @@ def publish_local(
         previous_count=previous_count,
     )
     if not dry_run:
-        check_error_rate_guard(len(all_errors), len(candidates))
+        check_error_rate_guard(len(photo_errors), len(candidates))
         if not final_guard.allowed:
             raise PublishError(final_guard.reason or "Refusing to publish empty or shrunken deck")
 
@@ -683,6 +697,7 @@ def publish_local(
             actions=tuple(actions),
             diff=manifest_diff,
             guard=final_guard,
+            skipped_collections=skipped_col_tuple,
         )
 
     # Atomic manifest swap happens AFTER all slides are written and BEFORE pruning stale slides.
@@ -704,6 +719,7 @@ def publish_local(
         actions=tuple(actions),
         diff=manifest_diff,
         guard=final_guard,
+        skipped_collections=skipped_col_tuple,
     )
 
 
@@ -726,6 +742,7 @@ def publish_remote(
     order: Sequence[str],
     origin: str,
     skipped_heic: int = 0,
+    skipped_collections: Sequence[SkippedCollection] = (),
     prior_errors: Sequence[Mapping[str, Any]] = (),
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     include_semantic_fields: bool = True,
@@ -745,6 +762,7 @@ def publish_remote(
         order=order,
         origin=origin,
         skipped_heic=skipped_heic,
+        skipped_collections=skipped_collections,
         prior_errors=prior_errors,
         display_config=display_config,
         include_semantic_fields=include_semantic_fields,
@@ -1015,6 +1033,7 @@ def sync_and_publish(
                 order=order,
                 origin=origin,
                 skipped_heic=listing.skipped_heic,
+                skipped_collections=listing.skipped_collections,
                 prior_errors=sync_errors,
                 display_config=display_config,
                 dry_run=dry_run,
@@ -1032,6 +1051,7 @@ def sync_and_publish(
                 order=order,
                 origin=origin,
                 skipped_heic=listing.skipped_heic,
+                skipped_collections=listing.skipped_collections,
                 prior_errors=sync_errors,
                 display_config=display_config,
                 dry_run=dry_run,

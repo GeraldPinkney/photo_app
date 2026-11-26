@@ -637,11 +637,16 @@ def _run_publish_cli(
         if nc_source is not None:
             nc_source.close()
 
+    skipped_part = (
+        f", skipped_collections={len(result.skipped_collections)}"
+        if result.skipped_collections
+        else ""
+    )
     if result.dry_run:
         out.write(
             f"DRY-RUN: {result.manifest['count']} slide(s) planned "
             f"(render={result.rendered_count}, reuse={result.reused_count}, "
-            f"prune={len(result.pruned)})\n"
+            f"prune={len(result.pruned)}{skipped_part})\n"
         )
         if result.guard is not None and not result.guard.allowed:
             out.write(f"DRY-RUN WOULD REFUSE: {result.guard.reason}\n")
@@ -658,7 +663,7 @@ def _run_publish_cli(
         out.write(
             f"Published {result.manifest['count']} slide(s) to {dest_desc} "
             f"(rendered={result.rendered_count}, reused={result.reused_count}, "
-            f"pruned={len(result.pruned)})\n"
+            f"pruned={len(result.pruned)}{skipped_part})\n"
         )
     return 0
 

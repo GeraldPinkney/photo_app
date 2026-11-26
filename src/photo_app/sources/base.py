@@ -60,11 +60,21 @@ class SourcePhoto:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedCollection:
+    """Record of an unreadable child collection soft-skipped during remote discovery."""
+
+    collection: str
+    status: int
+
+
+@dataclass(frozen=True, slots=True)
 class SourceListing:
     """Result of listing a photo source in deterministic ``rel_path`` order."""
 
     photos: tuple[SourcePhoto, ...]
     skipped_heic: int = 0
+    skipped_collections: tuple[SkippedCollection, ...] = ()
+    collections_visited: int = 0
 
 
 @runtime_checkable
@@ -175,8 +185,9 @@ def check_error_rate_guard(
     total_count: int,
     *,
     max_error_fraction: float = DEFAULT_MAX_ERROR_FRACTION,
+    unit: str = "photos",
 ) -> None:
-    """Abort before publishing if per-photo failure rate exceeds ``max_error_fraction`` (>20%)."""
+    """Abort if failure rate exceeds ``max_error_fraction`` (>20%)."""
     if error_count < 0 or total_count < 0:
         raise ValueError("Counts must be non-negative")
     if not (0.0 <= max_error_fraction <= 1.0):
@@ -184,7 +195,7 @@ def check_error_rate_guard(
     if total_count > 0 and error_count > max_error_fraction * total_count:
         pct = int(round(max_error_fraction * 100))
         raise ErrorRateGuardError(
-            f"{error_count} of {total_count} photos failed (>{pct}%); aborting before publish"
+            f"{error_count} of {total_count} {unit} failed (>{pct}%); aborting"
         )
 
 

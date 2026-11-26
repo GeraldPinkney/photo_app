@@ -714,6 +714,53 @@ def test_allow_empty_deck_and_dry_run_guard_decision(tmp_path: Path) -> None:
         assert not slides[0].exists()
 
 
+def test_sync_and_publish_surfaces_skipped_collections_in_manifest_errors(tmp_path: Path) -> None:
+    from photo_app.sources import SkippedCollection, SourceListing, SourcePhoto
+
+    src_img = _save_jpeg(tmp_path / "lib" / "ok.jpg", (1920, 1200), (40, 120, 180))
+    raw_bytes = src_img.read_bytes()
+
+    class _DegradedSource:
+        def list_photos(self) -> SourceListing:
+            return SourceListing(
+                photos=(
+                    SourcePhoto(
+                        rel_path="Ok/ok.jpg",
+                        fingerprint=PhotoFingerprint(
+                            size=len(raw_bytes),
+                            mtime=src_img.stat().st_mtime,
+                            etag='"ok-1"',
+                        ),
+                        local_path=src_img,
+                    ),
+                ),
+                skipped_heic=0,
+                skipped_collections=(SkippedCollection(collection="Locked", status=403),),
+                collections_visited=5,
+            )
+
+        def fetch_bytes(self, photo: SourcePhoto) -> bytes:
+            return raw_bytes
+
+    output_dir = tmp_path / "published"
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    with PhotoCatalog(tmp_path / "state" / "catalog.db") as catalog:
+        result = sync_and_publish(
+            source=_DegradedSource(),
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="degraded-test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+        )
+    assert result.manifest["count"] == 1
+    assert result.skipped_collections == (SkippedCollection(collection="Locked", status=403),)
+    assert any(
+        err.get("collection") == "Locked" and err.get("status") == 403
+        for err in result.manifest["errors"]
+    )
+
+
 def test_publishers_modules_have_no_cli_or_ml_imports() -> None:
     pub_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "publishers"
     forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")
