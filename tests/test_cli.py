@@ -379,7 +379,7 @@ def test_cli_publish_local_dry_run_and_real_publish(tmp_path: Path) -> None:
     assert "DRY-RUN" in out_dry.getvalue()
     assert not (out_dir / "manifest.json").exists()
 
-    # Real local publish writes manifest.json and rendered slide
+    # Real local publish with --min-slides 1 writes manifest.json and rendered slide
     out_real = io.StringIO()
     err_real = io.StringIO()
     rc_real = run_cli(
@@ -391,6 +391,8 @@ def test_cli_publish_local_dry_run_and_real_publish(tmp_path: Path) -> None:
             str(db_path),
             "--output-dir",
             str(out_dir),
+            "--min-slides",
+            "1",
         ],
         stdout=out_real,
         stderr=err_real,
@@ -399,3 +401,121 @@ def test_cli_publish_local_dry_run_and_real_publish(tmp_path: Path) -> None:
     assert err_real.getvalue() == ""
     assert (out_dir / "manifest.json").is_file()
     assert "Published 1 slide(s)" in out_real.getvalue()
+
+
+def test_cli_publish_refuses_empty_and_shrunken_deck_and_supports_escape_hatch(
+    tmp_path: Path,
+) -> None:
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "Cornwall" / "beach.jpg", (1920, 1200))
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+
+    # Seed a 1-slide published deck
+    assert (
+        run_cli(
+            [
+                "publish",
+                "--source-dir",
+                str(lib_dir),
+                "--catalog-db",
+                str(db_path),
+                "--output-dir",
+                str(out_dir),
+                "--min-slides",
+                "1",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    orig_manifest = (out_dir / "manifest.json").read_text(encoding="utf-8")
+    existing_jpgs = [p.name for p in out_dir.glob("*.jpg")]
+    assert len(existing_jpgs) == 1
+
+    # 1. Default --min-slides (50) refuses a 1-slide deck with non-zero exit
+    out_floor = io.StringIO()
+    err_floor = io.StringIO()
+    rc_floor = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+        ],
+        stdout=out_floor,
+        stderr=err_floor,
+    )
+    assert rc_floor != 0
+    assert "50" in err_floor.getvalue()
+    assert "1" in err_floor.getvalue()
+    assert (out_dir / "manifest.json").read_text(encoding="utf-8") == orig_manifest
+
+    # 2. Empty source on a fresh catalog refuses and preserves existing manifest + slide
+    cold_db = tmp_path / "cold" / "catalog.db"
+    out_empty = io.StringIO()
+    err_empty = io.StringIO()
+    rc_empty = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(empty_dir),
+            "--catalog-db",
+            str(cold_db),
+            "--output-dir",
+            str(out_dir),
+        ],
+        stdout=out_empty,
+        stderr=err_empty,
+    )
+    assert rc_empty != 0
+    assert (out_dir / "manifest.json").read_text(encoding="utf-8") == orig_manifest
+    assert (out_dir / existing_jpgs[0]).is_file()
+
+    # 3. --dry-run reports would-be refusal without mutating files
+    out_dry = io.StringIO()
+    err_dry = io.StringIO()
+    rc_dry = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(empty_dir),
+            "--catalog-db",
+            str(cold_db),
+            "--output-dir",
+            str(out_dir),
+            "--dry-run",
+        ],
+        stdout=out_dry,
+        stderr=err_dry,
+    )
+    assert rc_dry == 0
+    assert "REFUSE" in out_dry.getvalue().upper()
+    assert (out_dir / "manifest.json").read_text(encoding="utf-8") == orig_manifest
+
+    # 4. --allow-empty-deck explicitly restores teardown behavior
+    out_teardown = io.StringIO()
+    err_teardown = io.StringIO()
+    rc_teardown = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(empty_dir),
+            "--catalog-db",
+            str(cold_db),
+            "--output-dir",
+            str(out_dir),
+            "--allow-empty-deck",
+        ],
+        stdout=out_teardown,
+        stderr=err_teardown,
+    )
+    assert rc_teardown == 0
+    assert err_teardown.getvalue() == ""
+    assert not (out_dir / existing_jpgs[0]).exists()

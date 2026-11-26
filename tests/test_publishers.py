@@ -26,16 +26,19 @@ from photo_app.models import (
     QualityReport,
 )
 from photo_app.publishers import (
+    DEFAULT_MIN_SLIDES,
     MANIFEST_NAME,
     RENDER_MANIFEST_NAME,
     SCHEMA_VERSION,
     CommandResult,
+    DeckGuardDecision,
     ManifestDiff,
     PublishError,
     PublishResult,
     RemoteTarget,
     build_manifest_payload,
     diff_manifests,
+    evaluate_deck_guard,
     publish_local,
     publish_remote,
     sync_and_publish,
@@ -521,6 +524,194 @@ def test_sync_and_publish_end_to_end_updates_catalog_and_display_history(tmp_pat
         assert entry is not None
         assert entry.show_count == 1
         assert entry.last_shown_at is not None
+
+
+def _seed_existing_deck(output_dir: Path, count: int = 1) -> tuple[Path, list[Path], str]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    slides: list[Path] = []
+    items: list[dict[str, Any]] = []
+    for idx in range(count):
+        name = f"000000000{idx}-existing_{idx}.jpg"
+        slide_path = output_dir / name
+        slide_path.write_bytes(b"\xff\xd8existing\xff\xd9")
+        slides.append(slide_path)
+        items.append(
+            {
+                "name": name,
+                "kind": "single",
+                "date": "2026-06-19",
+                "day_order": idx,
+                "sources": [f"existing_{idx}.jpg"],
+            }
+        )
+    manifest_text = (
+        json.dumps(
+            {
+                "schema": 2,
+                "count": count,
+                "generated_at": "2026-06-19T10:00:00Z",
+                "origin": "cloud.example.test",
+                "skipped_heic": 0,
+                "errors": [],
+                "selection": {
+                    "photos": count,
+                    "admitted": count,
+                    "rejected": {
+                        "too_small": 0,
+                        "aspect": 0,
+                        "screenshot": 0,
+                        "duplicate": 0,
+                        "day_ceiling": 0,
+                        "month_share": 0,
+                        "cap": 0,
+                    },
+                    "slides": count,
+                    "days_covered": 1,
+                    "days_total": 1,
+                    "undated": 0,
+                },
+                "items": items,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    manifest_path = output_dir / MANIFEST_NAME
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+    return manifest_path, slides, manifest_text
+
+
+def test_empty_source_refuses_to_publish_or_prune_existing_local_and_remote_deck(
+    tmp_path: Path,
+) -> None:
+    assert DEFAULT_MIN_SLIDES == 50
+    empty_lib = tmp_path / "empty_lib"
+    empty_lib.mkdir()
+    output_dir = tmp_path / "published"
+    manifest_path, slides, orig_manifest = _seed_existing_deck(output_dir, count=1)
+
+    commands: list[list[str]] = []
+
+    def _recording_runner(cmd: Sequence[str]) -> CommandResult:
+        commands.append(list(cmd))
+        return CommandResult(returncode=0)
+
+    target = RemoteTarget(host="192.168.178.56", user="hermes")
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+
+    with PhotoCatalog(tmp_path / "state" / "catalog.db") as catalog:
+        # 1. Local publish refuses empty deck and leaves existing slide + manifest untouched
+        with pytest.raises(PublishError, match=r"0 slide"):
+            sync_and_publish(
+                source=LocalFolderSource(empty_lib),
+                catalog=catalog,
+                output_dir=output_dir,
+                origin="empty-test",
+                today=date(2026, 6, 20),
+                display_config=cfg,
+            )
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+        assert slides[0].is_file()
+
+        # 2. Remote publish refuses BEFORE invoking any ssh/rsync command
+        with pytest.raises(PublishError, match=r"0 slide"):
+            sync_and_publish(
+                source=LocalFolderSource(empty_lib),
+                catalog=catalog,
+                output_dir=output_dir,
+                origin="empty-test",
+                today=date(2026, 6, 20),
+                display_config=cfg,
+                remote_target=target,
+                runner=_recording_runner,
+            )
+        assert commands == []
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+        assert slides[0].is_file()
+
+
+def test_shrunken_deck_below_min_slides_refused_with_both_counts_named(tmp_path: Path) -> None:
+    lib_dir = tmp_path / "partial_lib"
+    _save_jpeg(lib_dir / "2026" / "Trip" / "only_one.jpg", (1920, 1200), (40, 120, 180))
+    output_dir = tmp_path / "published"
+    manifest_path, slides, orig_manifest = _seed_existing_deck(output_dir, count=2)
+
+    commands: list[list[str]] = []
+
+    def _recording_runner(cmd: Sequence[str]) -> CommandResult:
+        commands.append(list(cmd))
+        return CommandResult(returncode=0)
+
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    with PhotoCatalog(tmp_path / "state" / "catalog.db") as catalog:
+        # Deck has 1 slide, floor is 2 (min_slides - 1), previous deck had 2
+        with pytest.raises(PublishError) as exc_info:
+            sync_and_publish(
+                source=LocalFolderSource(lib_dir),
+                catalog=catalog,
+                output_dir=output_dir,
+                origin="partial-test",
+                today=date(2026, 6, 20),
+                display_config=cfg,
+                remote_target=RemoteTarget(host="192.168.178.56", user="hermes"),
+                min_slides=2,
+                runner=_recording_runner,
+            )
+        msg = str(exc_info.value)
+        assert "1" in msg
+        assert "2" in msg
+        assert "previous" in msg.lower()
+        assert commands == []
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+        assert all(s.is_file() for s in slides)
+
+
+def test_allow_empty_deck_and_dry_run_guard_decision(tmp_path: Path) -> None:
+    empty_lib = tmp_path / "empty_lib"
+    empty_lib.mkdir()
+    output_dir = tmp_path / "published"
+    manifest_path, slides, orig_manifest = _seed_existing_deck(output_dir, count=1)
+
+    decision = evaluate_deck_guard(0, min_slides=50, allow_empty_deck=False, previous_count=1)
+    assert isinstance(decision, DeckGuardDecision)
+    assert decision.allowed is False
+    assert decision.reason is not None
+
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    with PhotoCatalog(tmp_path / "state" / "catalog.db") as catalog:
+        # 1. Dry-run reports would-be refusal in PublishResult.guard without mutating files
+        dry = sync_and_publish(
+            source=LocalFolderSource(empty_lib),
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="empty-test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+            min_slides=50,
+            dry_run=True,
+        )
+        assert dry.dry_run is True
+        assert dry.guard is not None
+        assert dry.guard.allowed is False
+        assert dry.guard.previous_count == 1
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+        assert slides[0].is_file()
+
+        # 2. allow_empty_deck=True explicitly permits intentional teardown
+        teardown = sync_and_publish(
+            source=LocalFolderSource(empty_lib),
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="empty-test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+            min_slides=50,
+            allow_empty_deck=True,
+        )
+        assert teardown.guard is not None
+        assert teardown.guard.allowed is True
+        assert teardown.manifest["count"] == 0
+        assert not slides[0].exists()
 
 
 def test_publishers_modules_have_no_cli_or_ml_imports() -> None:

@@ -26,7 +26,7 @@ from photo_app.classifiers.onnx_clip import (
 )
 from photo_app.models import ClassificationResult, PhotoAnalysis
 from photo_app.pipeline import PhotoPipeline
-from photo_app.publishers import RemoteTarget, sync_and_publish
+from photo_app.publishers import DEFAULT_MIN_SLIDES, RemoteTarget, sync_and_publish
 from photo_app.sources import (
     LocalFolderSource,
     NextcloudConfig,
@@ -534,6 +534,24 @@ def build_publish_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Plan publish actions and diff against existing manifest without mutating files.",
     )
+    parser.add_argument(
+        "--min-slides",
+        type=int,
+        default=DEFAULT_MIN_SLIDES,
+        metavar="N",
+        help=(
+            f"Minimum slide count required before publishing or pruning "
+            f"(default: {DEFAULT_MIN_SLIDES})."
+        ),
+    )
+    parser.add_argument(
+        "--allow-empty-deck",
+        action="store_true",
+        help=(
+            "Explicit escape hatch allowing publication/pruning of an empty or below-floor "
+            "deck (for intentional teardown only)."
+        ),
+    )
     parser.add_argument("--labels", action="append", metavar="CSV", help="Candidate categories.")
     parser.add_argument("--tags", action="append", metavar="CSV", help="Candidate scene tags.")
     parser.add_argument(
@@ -551,6 +569,10 @@ def _run_publish_cli(
     err: TextIO,
 ) -> int:
     args = build_publish_parser().parse_args(list(argv))
+    if args.min_slides < 0:
+        err.write("Error: --min-slides must be non-negative.\n")
+        return 2
+
     resolved_clf, rc = _resolve_classifier(
         injected=classifier,
         onnx_model=args.onnx_model,
@@ -604,6 +626,8 @@ def _run_publish_cli(
                 exclusions=parse_csv_labels(args.exclusions),
                 remote_target=remote_target,
                 dry_run=args.dry_run,
+                min_slides=args.min_slides,
+                allow_empty_deck=args.allow_empty_deck,
                 verify_url=args.verify_url,
             )
     except Exception as exc:
@@ -619,6 +643,8 @@ def _run_publish_cli(
             f"(render={result.rendered_count}, reuse={result.reused_count}, "
             f"prune={len(result.pruned)})\n"
         )
+        if result.guard is not None and not result.guard.allowed:
+            out.write(f"DRY-RUN WOULD REFUSE: {result.guard.reason}\n")
         if result.diff is not None:
             out.write(f"Diff: {result.diff.format_summary()}\n")
         for action in result.actions:

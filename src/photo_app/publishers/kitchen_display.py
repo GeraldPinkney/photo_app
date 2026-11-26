@@ -51,6 +51,7 @@ SCHEMA_VERSION = 2
 MANIFEST_NAME = "manifest.json"
 RENDER_MANIFEST_NAME = ".render-manifest.json"
 STALE_TMP_SECONDS = 3600
+DEFAULT_MIN_SLIDES = 50
 
 _BASE_REJECTED_KEYS = (
     "too_small",
@@ -188,6 +189,89 @@ class ManifestDiff:
 
 
 @dataclass(frozen=True, slots=True)
+class DeckGuardDecision:
+    """Outcome of the empty/shrunken deck publish guard."""
+
+    allowed: bool
+    reason: str | None
+    slide_count: int
+    min_slides: int
+    previous_count: int | None = None
+    allow_empty_deck: bool = False
+
+
+def evaluate_deck_guard(
+    slide_count: int,
+    *,
+    min_slides: int = 1,
+    allow_empty_deck: bool = False,
+    previous_count: int | None = None,
+) -> DeckGuardDecision:
+    """Evaluate whether a deck of ``slide_count`` slides is safe to publish and prune."""
+    if slide_count < 0:
+        raise ValueError("slide_count must be non-negative")
+    if min_slides < 0:
+        raise ValueError("min_slides must be non-negative")
+
+    if allow_empty_deck:
+        return DeckGuardDecision(
+            allowed=True,
+            reason=None,
+            slide_count=slide_count,
+            min_slides=min_slides,
+            previous_count=previous_count,
+            allow_empty_deck=True,
+        )
+
+    prev_desc = f"previous={previous_count}" if previous_count is not None else "previous=none"
+    if slide_count == 0:
+        return DeckGuardDecision(
+            allowed=False,
+            reason=(
+                f"Refusing to publish empty deck (0 slides, {prev_desc}); "
+                "pass --allow-empty-deck for intentional teardown."
+            ),
+            slide_count=slide_count,
+            min_slides=min_slides,
+            previous_count=previous_count,
+            allow_empty_deck=False,
+        )
+    if slide_count < min_slides:
+        return DeckGuardDecision(
+            allowed=False,
+            reason=(
+                f"Refusing to publish shrunken deck ({slide_count} slide(s) < "
+                f"min_slides={min_slides}, {prev_desc}); "
+                "adjust --min-slides or pass --allow-empty-deck for intentional teardown."
+            ),
+            slide_count=slide_count,
+            min_slides=min_slides,
+            previous_count=previous_count,
+            allow_empty_deck=False,
+        )
+    return DeckGuardDecision(
+        allowed=True,
+        reason=None,
+        slide_count=slide_count,
+        min_slides=min_slides,
+        previous_count=previous_count,
+        allow_empty_deck=False,
+    )
+
+
+def _extract_manifest_count(manifest: Mapping[str, Any] | None) -> int | None:
+    if manifest is None:
+        return None
+    raw_count = manifest.get("count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0:
+        return raw_count
+    items = manifest.get("items")
+    if isinstance(items, list):
+        return len(items)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class PublishResult:
     """Structured summary of a local or remote publish operation."""
 
@@ -199,6 +283,7 @@ class PublishResult:
     dry_run: bool
     actions: tuple[str, ...] = ()
     diff: ManifestDiff | None = None
+    guard: DeckGuardDecision | None = None
 
 
 def _shell_remote_path(remote_dir: str, *parts: str) -> str:
@@ -459,12 +544,24 @@ def publish_local(
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     include_semantic_fields: bool = True,
     dry_run: bool = False,
+    min_slides: int = 1,
+    allow_empty_deck: bool = False,
     generated_at: datetime | None = None,
     now: float | None = None,
 ) -> PublishResult:
     """Render slides incrementally and atomically publish ``manifest.json`` to ``output_dir``."""
     existing_manifest = _load_json_dict(output_dir / MANIFEST_NAME)
+    previous_count = _extract_manifest_count(existing_manifest)
     prev_render_manifest = _load_render_manifest(output_dir / RENDER_MANIFEST_NAME)
+
+    pre_guard = evaluate_deck_guard(
+        len(order),
+        min_slides=min_slides,
+        allow_empty_deck=allow_empty_deck,
+        previous_count=previous_count,
+    )
+    if not dry_run and not pre_guard.allowed:
+        raise PublishError(pre_guard.reason or "Refusing to publish empty or shrunken deck")
 
     if not dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -542,8 +639,16 @@ def publish_local(
         items.append(item_entry)
 
     all_errors = [dict(e) for e in prior_errors] + render_errors
+    final_guard = evaluate_deck_guard(
+        len(items),
+        min_slides=min_slides,
+        allow_empty_deck=allow_empty_deck,
+        previous_count=previous_count,
+    )
     if not dry_run:
         check_error_rate_guard(len(all_errors), len(candidates))
+        if not final_guard.allowed:
+            raise PublishError(final_guard.reason or "Refusing to publish empty or shrunken deck")
 
     payload = build_manifest_payload(
         origin=origin,
@@ -566,6 +671,8 @@ def publish_local(
         )
         for stale in pruned:
             actions.append(f"prune {stale}")
+        if not final_guard.allowed and final_guard.reason:
+            actions.append(f"refuse: {final_guard.reason}")
         return PublishResult(
             manifest=payload,
             rendered_count=rendered_count,
@@ -575,6 +682,7 @@ def publish_local(
             dry_run=True,
             actions=tuple(actions),
             diff=manifest_diff,
+            guard=final_guard,
         )
 
     # Atomic manifest swap happens AFTER all slides are written and BEFORE pruning stale slides.
@@ -595,6 +703,7 @@ def publish_local(
         dry_run=False,
         actions=tuple(actions),
         diff=manifest_diff,
+        guard=final_guard,
     )
 
 
@@ -621,6 +730,8 @@ def publish_remote(
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     include_semantic_fields: bool = True,
     dry_run: bool = False,
+    min_slides: int = 1,
+    allow_empty_deck: bool = False,
     generated_at: datetime | None = None,
     runner: CommandRunner = _default_command_runner,
 ) -> PublishResult:
@@ -638,6 +749,8 @@ def publish_remote(
         display_config=display_config,
         include_semantic_fields=include_semantic_fields,
         dry_run=dry_run,
+        min_slides=min_slides,
+        allow_empty_deck=allow_empty_deck,
         generated_at=generated_at,
     )
     if dry_run:
@@ -765,6 +878,8 @@ def sync_and_publish(
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     remote_target: RemoteTarget | None = None,
     dry_run: bool = False,
+    min_slides: int = 1,
+    allow_empty_deck: bool = False,
     verify_url: str | None = None,
     runner: CommandRunner = _default_command_runner,
     http_client: httpx.Client | None = None,
@@ -780,7 +895,8 @@ def sync_and_publish(
 
         prev_entries = catalog.list_entries()
         listing = source.list_photos()
-        check_shrinkage_guard(len(prev_entries), len(listing.photos))
+        if not allow_empty_deck:
+            check_shrinkage_guard(len(prev_entries), len(listing.photos))
 
         sync_errors: list[dict[str, Any]] = []
         active_rel_paths: set[str] = set()
@@ -875,7 +991,6 @@ def sync_and_publish(
 
         if not dry_run:
             check_error_rate_guard(len(sync_errors), len(listing.photos))
-            catalog.prune_missing(active_rel_paths)
 
         candidates = [
             cand
@@ -903,6 +1018,8 @@ def sync_and_publish(
                 prior_errors=sync_errors,
                 display_config=display_config,
                 dry_run=dry_run,
+                min_slides=min_slides,
+                allow_empty_deck=allow_empty_deck,
                 runner=runner,
             )
         else:
@@ -918,9 +1035,12 @@ def sync_and_publish(
                 prior_errors=sync_errors,
                 display_config=display_config,
                 dry_run=dry_run,
+                min_slides=min_slides,
+                allow_empty_deck=allow_empty_deck,
             )
 
         if not dry_run:
+            catalog.prune_missing(active_rel_paths)
             shown_at = datetime.now(UTC)
             for item in result.manifest["items"]:
                 for rel_path in item["sources"]:

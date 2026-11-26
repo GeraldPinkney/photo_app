@@ -1,18 +1,21 @@
 """Display publishers for photo_app."""
 
 from photo_app.publishers.kitchen_display import (
+    DEFAULT_MIN_SLIDES,
     MANIFEST_NAME,
     RENDER_MANIFEST_NAME,
     SCHEMA_VERSION,
     STALE_TMP_SECONDS,
     CommandResult,
     CommandRunner,
+    DeckGuardDecision,
     ManifestDiff,
     PublishError,
     PublishResult,
     RemoteTarget,
     build_manifest_payload,
     diff_manifests,
+    evaluate_deck_guard,
     publish_local,
     publish_remote,
     sync_and_publish,
@@ -21,18 +24,21 @@ from photo_app.publishers.kitchen_display import (
 )
 
 __all__ = [
+    "DEFAULT_MIN_SLIDES",
     "MANIFEST_NAME",
     "RENDER_MANIFEST_NAME",
     "SCHEMA_VERSION",
     "STALE_TMP_SECONDS",
     "CommandResult",
     "CommandRunner",
+    "DeckGuardDecision",
     "ManifestDiff",
     "PublishError",
     "PublishResult",
     "RemoteTarget",
     "build_manifest_payload",
     "diff_manifests",
+    "evaluate_deck_guard",
     "publish_local",
     "publish_remote",
     "sync_and_publish",
