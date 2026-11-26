@@ -1,0 +1,41 @@
+# Git & IDE metadata
+.git/
+.gitignore
+.gitattributes
+.github/
+.agents/
+.idea/
+.vscode/
+.DS_Store
+
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+pytest-report.xml
+dist/
+build/
+*.egg-info/
+
+# Local data, models, secrets, and media
+.env
+.env.*
+data/
+models/
+secrets/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+
+# Tests & docs (not needed in runtime container image)
+tests/
+docs/
+docker-compose.yml
+Dockerfile

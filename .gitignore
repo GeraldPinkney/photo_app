@@ -17,6 +17,7 @@ pytest-report.xml
 # Local data, models, and secrets
 .env
 .env.*
+!.env.example
 data/
 models/
 *.jpg
