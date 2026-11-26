@@ -36,7 +36,7 @@ Follow this end-to-end procedure when picking up a `photo_app` GitHub Issue.
    uv run ruff format .
    ```
 
-## 4. Verification & Optional Local Smoke Check
+## 4. Verification & Human-Reviewable Check
 1. Run the full quality gate:
    ```powershell
    uv run ruff check .
@@ -44,7 +44,8 @@ Follow this end-to-end procedure when picking up a `photo_app` GitHub Issue.
    uv run mypy src tests
    uv run pytest
    ```
-2. When relevant to the issue (e.g. scanner, analyzers, CLI, renderer) and a local gitignored `data/sample_photos/` folder exists, run a **read-only** smoke check against it to catch real-world filename, EXIF, or format quirks (never modify or commit files in `data/`).
+2. Run a concrete **human-reviewable check** producing actual user-visible output demonstrating the change (for example, invoking the updated `photo-app` CLI command on synthetic data, capturing rendered manifest/log/error output, or showing the resulting diff for docs/config tasks).
+3. When relevant to the issue (e.g. scanner, analyzers, CLI, renderer) and a local gitignored `data/sample_photos/` folder exists, run a **read-only** smoke check against it to catch real-world filename, EXIF, or format quirks (never modify or commit files in `data/`).
 
 ## 5. Local Commit & Handoff
 1. Confirm `git status` contains only files scoped to `#<N>`.
@@ -52,5 +53,9 @@ Follow this end-to-end procedure when picking up a `photo_app` GitHub Issue.
    ```powershell
    git commit -m "<type>: <concise summary>" -m "Closes #<N>"
    ```
-3. Provide a concise handoff mapping changes to each Acceptance Criterion, verification outputs, and any follow-up issues logged.
+3. Provide a concise handoff including:
+   - Changes mapped to each Acceptance Criterion and automated verification outputs.
+   - **Human-Reviewable Check:** the exact command run and its actual user-visible output so the user can inspect behavior directly.
+   - **Plan vs. Execution Delta:** any difference between the approved plan and what was actually implemented/discovered (or explicitly `None — implemented as planned`).
+   - Any follow-up issues logged.
 4. **Stop before pushing, opening a PR, merging, or closing the issue** until the user approves (then use `github-tracking` Step 4).
