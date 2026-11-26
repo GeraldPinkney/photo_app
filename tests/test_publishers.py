@@ -1,0 +1,540 @@
+"""Unit tests for kitchen-display schema-2 publisher (local, SSH/rsync, dry-run, verification)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import time
+from collections.abc import Sequence
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+
+from photo_app.catalog import PhotoCatalog, cache_name
+from photo_app.curator import CurationConfig, CuratorCandidate, day_order, select_slides
+from photo_app.models import (
+    ClassificationResult,
+    ExifMetadata,
+    Photo,
+    PhotoAnalysis,
+    PhotoFingerprint,
+    QualityReport,
+)
+from photo_app.publishers import (
+    MANIFEST_NAME,
+    RENDER_MANIFEST_NAME,
+    SCHEMA_VERSION,
+    CommandResult,
+    ManifestDiff,
+    PublishError,
+    PublishResult,
+    RemoteTarget,
+    build_manifest_payload,
+    diff_manifests,
+    publish_local,
+    publish_remote,
+    sync_and_publish,
+    validate_schema2_manifest,
+    verify_published_manifest,
+)
+from photo_app.renderer import DisplayConfig
+from photo_app.sources import LocalFolderSource
+
+
+def _save_jpeg(
+    path: Path, size: tuple[int, int] = (1920, 1200), color: tuple[int, int, int] = (60, 120, 180)
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", size, color)
+    try:
+        img.save(path, format="JPEG", quality=92)
+    finally:
+        img.close()
+    return path
+
+
+def _populate_catalog_and_cache(tmp_path: Path) -> tuple[PhotoCatalog, list[CuratorCandidate]]:
+    db_path = tmp_path / "data" / "catalog.db"
+    cache_dir = tmp_path / "data" / "cache"
+    lib_dir = tmp_path / "lib"
+
+    p1 = _save_jpeg(lib_dir / "2026" / "Cornwall" / "garden.jpg", (1920, 1200), (40, 140, 80))
+    p2 = _save_jpeg(lib_dir / "2025" / "Trip" / "left.jpg", (1200, 1600), (180, 60, 40))
+    p3 = _save_jpeg(lib_dir / "2025" / "Trip" / "right.jpg", (1200, 1600), (40, 60, 180))
+
+    specs = [
+        (
+            p1,
+            "2026/Cornwall/garden.jpg",
+            '"e1"',
+            1920,
+            1200,
+            datetime(2026, 6, 18, 12, 0),
+            0x0001,
+            ("travel",),
+        ),
+        (
+            p2,
+            "2025/Trip/left.jpg",
+            '"e2"',
+            1200,
+            1600,
+            datetime(2025, 5, 12, 10, 0),
+            0x0F0F,
+            ("family",),
+        ),
+        (
+            p3,
+            "2025/Trip/right.jpg",
+            '"e3"',
+            1200,
+            1600,
+            datetime(2025, 5, 12, 11, 0),
+            0xF0F0,
+            ("family",),
+        ),
+    ]
+
+    catalog = PhotoCatalog(db_path, cache_dir=cache_dir)
+    candidates: list[CuratorCandidate] = []
+    for path, rel, etag, w, h, dt, dh, cats in specs:
+        photo = Photo(
+            path=path,
+            rel_path=rel,
+            fingerprint=PhotoFingerprint(
+                size=path.stat().st_size, mtime=path.stat().st_mtime, etag=etag
+            ),
+        )
+        catalog.ensure_cached(photo)
+        entry = catalog.checkpoint_analysis(
+            PhotoAnalysis(
+                photo=photo,
+                exif=ExifMetadata(captured_at=dt, width=w, height=h),
+                quality=QualityReport(width=w, height=h, luma=128.0, sharpness=350.0),
+                dhash=dh,
+                classification=ClassificationResult(
+                    categories=cats,
+                    tags=("outdoor",),
+                    scores={cats[0]: 0.9},
+                    model_version="clip-v1",
+                ),
+            )
+        )
+        cand = CuratorCandidate.from_catalog_entry(entry)
+        assert cand is not None
+        candidates.append(cand)
+    return catalog, candidates
+
+
+def test_build_and_validate_schema2_manifest_matches_kitchen_display_contract(
+    tmp_path: Path,
+) -> None:
+    catalog, candidates = _populate_catalog_and_cache(tmp_path)
+    try:
+        selection = select_slides(candidates, today=date(2026, 6, 20))
+        order = day_order(selection, seed=date(2026, 6, 20))
+        entries = {e.rel_path: e for e in catalog.list_entries()}
+        slides_by_key = {s.key: s for s in selection.slides}
+
+        items: list[dict[str, Any]] = []
+        for idx, key in enumerate(order):
+            slide = slides_by_key[key]
+            cnames = [entries[n].local_cache_name or cache_name(n) for n in slide.names]
+            name = (
+                cnames[0]
+                if slide.kind != "pair"
+                else f"pair-{min(cnames)[:10]}-{max(cnames)[:10]}.jpg"
+            )
+            items.append(
+                {
+                    "name": name,
+                    "kind": slide.kind,
+                    "date": slide.captured_at.date().isoformat() if slide.captured_at else None,
+                    "day_order": idx,
+                    "sources": list(slide.names),
+                    "categories": ["family"],
+                }
+            )
+
+        payload = build_manifest_payload(
+            origin="cloud.example.test",
+            skipped_heic=0,
+            errors=[],
+            candidates=candidates,
+            selection=selection,
+            items=items,
+            generated_at=datetime(2026, 6, 20, 10, 0, 0, tzinfo=UTC),
+        )
+        assert payload["schema"] == SCHEMA_VERSION == 2
+        assert payload["count"] == len(items) == 2
+        assert payload["generated_at"] == "2026-06-20T10:00:00Z"
+        assert payload["origin"] == "cloud.example.test"
+        assert set(payload["selection"].keys()) == {
+            "photos",
+            "admitted",
+            "rejected",
+            "slides",
+            "days_covered",
+            "days_total",
+            "undated",
+        }
+        # Contract validator accepts valid payload (including optional additive item fields)
+        validate_schema2_manifest(payload)
+
+        # Mutating schema or count fails contract validation
+        bad = dict(payload, count=999)
+        with pytest.raises(ValueError, match="count"):
+            validate_schema2_manifest(bad)
+    finally:
+        catalog.close()
+
+
+def test_local_publish_atomic_ordering_incremental_reuse_and_safe_pruning(tmp_path: Path) -> None:
+    catalog, candidates = _populate_catalog_and_cache(tmp_path)
+    try:
+        selection = select_slides(candidates, today=date(2026, 6, 20))
+        order = day_order(selection, seed=date(2026, 6, 20))
+        entries = {e.rel_path: e for e in catalog.list_entries()}
+
+        output_dir = tmp_path / "photos"
+        output_dir.mkdir(parents=True)
+
+        # Pre-seed stale slide, stale >1h .tmp, fresh .tmp, dotfile, and non-slide note
+        stale_slide = output_dir / "old_slide.jpg"
+        stale_slide.write_bytes(b"\xff\xd8old\xff\xd9")
+        stale_tmp = output_dir / "stale_upload.tmp"
+        stale_tmp.write_bytes(b"old-tmp")
+        old_time = time.time() - 7200
+        os.utime(stale_tmp, (old_time, old_time))
+        fresh_tmp = output_dir / "inflight.tmp"
+        fresh_tmp.write_bytes(b"fresh-tmp")
+        dotfile = output_dir / ".keep-me"
+        dotfile.write_text("dot", encoding="utf-8")
+        note = output_dir / "README.txt"
+        note.write_text("keep", encoding="utf-8")
+
+        # Existing manifest for shadow-mode dry-run diff test
+        (output_dir / MANIFEST_NAME).write_text(
+            json.dumps(
+                {
+                    "schema": 2,
+                    "count": 1,
+                    "generated_at": "2026-06-19T10:00:00Z",
+                    "origin": "cloud.example.test",
+                    "skipped_heic": 0,
+                    "errors": [],
+                    "selection": {
+                        "photos": 1,
+                        "admitted": 1,
+                        "rejected": {
+                            "too_small": 0,
+                            "aspect": 0,
+                            "screenshot": 0,
+                            "duplicate": 0,
+                            "day_ceiling": 0,
+                            "month_share": 0,
+                            "cap": 0,
+                        },
+                        "slides": 1,
+                        "days_covered": 1,
+                        "days_total": 1,
+                        "undated": 0,
+                    },
+                    "items": [
+                        {
+                            "name": "old_slide.jpg",
+                            "kind": "single",
+                            "date": "2026-06-19",
+                            "day_order": 0,
+                            "sources": ["old.jpg"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+
+        # 1. Dry-run performs ZERO mutations and returns diff against existing manifest
+        dry_res = publish_local(
+            output_dir=output_dir,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=order,
+            origin="cloud.example.test",
+            display_config=cfg,
+            dry_run=True,
+        )
+        assert isinstance(dry_res, PublishResult)
+        assert dry_res.dry_run is True
+        assert dry_res.rendered_count == 2
+        assert stale_slide.exists()
+        assert stale_tmp.exists()
+        assert dry_res.diff is not None
+        assert dry_res.diff.removed == ("old_slide.jpg",)
+        assert len(dry_res.diff.added) == 2
+
+        # 2. Real local publish renders slides, writes atomic manifest, prunes stale files only
+        res = publish_local(
+            output_dir=output_dir,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=order,
+            origin="cloud.example.test",
+            display_config=cfg,
+            dry_run=False,
+        )
+        assert res.dry_run is False
+        assert res.rendered_count == 2
+        assert res.reused_count == 0
+        assert "old_slide.jpg" in res.pruned
+        assert not stale_slide.exists()
+        assert not stale_tmp.exists()
+        assert fresh_tmp.exists()
+        assert dotfile.exists()
+        assert note.exists()
+        assert (output_dir / MANIFEST_NAME).is_file()
+        assert (output_dir / RENDER_MANIFEST_NAME).is_file()
+
+        manifest = json.loads((output_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
+        validate_schema2_manifest(manifest)
+        for item in manifest["items"]:
+            assert (output_dir / item["name"]).is_file()
+
+        # 3. Second publish with unchanged slides reuses cached renders (rendered_count == 0)
+        res2 = publish_local(
+            output_dir=output_dir,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=order,
+            origin="cloud.example.test",
+            display_config=cfg,
+            dry_run=False,
+        )
+        assert res2.rendered_count == 0
+        assert res2.reused_count == 2
+    finally:
+        catalog.close()
+
+
+def test_remote_ssh_rsync_publish_executes_slides_then_atomic_manifest_then_prune(
+    tmp_path: Path,
+) -> None:
+    catalog, candidates = _populate_catalog_and_cache(tmp_path)
+    try:
+        selection = select_slides(candidates, today=date(2026, 6, 20))
+        order = day_order(selection, seed=date(2026, 6, 20))
+        entries = {e.rel_path: e for e in catalog.list_entries()}
+        staging_dir = tmp_path / "staging"
+        target = RemoteTarget(
+            host="192.168.178.56",
+            user="hermes",
+            remote_dir="~/.local/share/kitchen-display/photos",
+            identity_file=tmp_path / "id_ed25519",
+        )
+        cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+
+        commands: list[list[str]] = []
+
+        def _fake_runner(cmd: Sequence[str]) -> CommandResult:
+            commands.append(list(cmd))
+            return CommandResult(returncode=0, stdout="", stderr="")
+
+        # 1. Dry-run executes ZERO remote commands and writes ZERO staging files
+        dry = publish_remote(
+            staging_dir=staging_dir,
+            target=target,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=order,
+            origin="cloud.example.test",
+            display_config=cfg,
+            dry_run=True,
+            runner=_fake_runner,
+        )
+        assert dry.dry_run is True
+        assert commands == []
+        assert not staging_dir.exists()
+
+        # 2. Real remote push enforces strict ordering:
+        #    [0] ssh mkdir -p
+        #    [1] rsync slides (*.jpg) WITHOUT --delete
+        #    [2] rsync manifest.json -> manifest.json.tmp
+        #    [3] ssh atomic mv -f manifest.json.tmp manifest.json
+        #    [4] rsync --delete stale *.jpg AFTER manifest swap
+        res = publish_remote(
+            staging_dir=staging_dir,
+            target=target,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=order,
+            origin="cloud.example.test",
+            display_config=cfg,
+            dry_run=False,
+            runner=_fake_runner,
+        )
+        assert res.dry_run is False
+        assert len(commands) == 5
+
+        assert commands[0][0] == "ssh"
+        assert "mkdir -p" in commands[0][-1]
+
+        assert commands[1][0] == "rsync"
+        assert "--delete" not in commands[1]
+        assert any("*.jpg" in arg for arg in commands[1])
+
+        assert commands[2][0] == "rsync"
+        assert commands[2][-2].endswith("manifest.json")
+        assert commands[2][-1].endswith("manifest.json.tmp")
+
+        assert commands[3][0] == "ssh"
+        assert "mv -f" in commands[3][-1]
+        assert "manifest.json.tmp" in commands[3][-1]
+        assert "manifest.json" in commands[3][-1]
+
+        assert commands[4][0] == "rsync"
+        assert "--delete" in commands[4]
+        assert any("*.jpg" in arg for arg in commands[4])
+
+        # Failing remote command raises PublishError
+        def _failing_runner(cmd: Sequence[str]) -> CommandResult:
+            return CommandResult(returncode=255, stdout="", stderr="Permission denied")
+
+        with pytest.raises(PublishError, match="Permission denied"):
+            publish_remote(
+                staging_dir=staging_dir,
+                target=target,
+                cache=catalog.cache,
+                entries=entries,
+                candidates=candidates,
+                selection=selection,
+                order=order,
+                origin="cloud.example.test",
+                display_config=cfg,
+                dry_run=False,
+                runner=_failing_runner,
+            )
+    finally:
+        catalog.close()
+
+
+def test_verify_published_manifest_and_diff_manifests() -> None:
+    valid_payload = {
+        "schema": 2,
+        "count": 1,
+        "generated_at": "2026-06-20T10:00:00Z",
+        "origin": "cloud.example.test",
+        "skipped_heic": 0,
+        "errors": [],
+        "selection": {
+            "photos": 1,
+            "admitted": 1,
+            "rejected": {
+                "too_small": 0,
+                "aspect": 0,
+                "screenshot": 0,
+                "duplicate": 0,
+                "day_ceiling": 0,
+                "month_share": 0,
+                "cap": 0,
+            },
+            "slides": 1,
+            "days_covered": 1,
+            "days_total": 1,
+            "undated": 0,
+        },
+        "items": [
+            {
+                "name": "0123456789-a.jpg",
+                "kind": "single",
+                "date": "2026-06-20",
+                "day_order": 0,
+                "sources": ["a.jpg"],
+            }
+        ],
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ok/manifest.json"):
+            return httpx.Response(200, json=valid_payload)
+        if request.url.path.endswith("/empty/manifest.json"):
+            return httpx.Response(200, json={**valid_payload, "count": 0, "items": []})
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        verified = verify_published_manifest("http://pi.local:8788/ok/manifest.json", client=client)
+        assert verified["count"] == 1
+
+        with pytest.raises(PublishError, match="non-empty"):
+            verify_published_manifest("http://pi.local:8788/empty/manifest.json", client=client)
+
+        with pytest.raises(PublishError, match="HTTP 503"):
+            verify_published_manifest("http://pi.local:8788/down/manifest.json", client=client)
+
+    diff = diff_manifests(
+        {"items": [{"name": "a.jpg"}, {"name": "b.jpg"}]},
+        {"items": [{"name": "b.jpg"}, {"name": "c.jpg"}]},
+    )
+    assert isinstance(diff, ManifestDiff)
+    assert diff.added == ("c.jpg",)
+    assert diff.removed == ("a.jpg",)
+    assert diff.unchanged == ("b.jpg",)
+
+
+def test_sync_and_publish_end_to_end_updates_catalog_and_display_history(tmp_path: Path) -> None:
+    lib_dir = tmp_path / "library"
+    _save_jpeg(lib_dir / "2026" / "Trip" / "sunset.jpg", (1920, 1200), (200, 120, 40))
+    db_path = tmp_path / "state" / "catalog.db"
+    cache_dir = tmp_path / "state" / "cache"
+    output_dir = tmp_path / "published"
+
+    source = LocalFolderSource(lib_dir)
+    with PhotoCatalog(db_path, cache_dir=cache_dir) as catalog:
+        result = sync_and_publish(
+            source=source,
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="local-library",
+            today=date(2026, 6, 20),
+            curation_config=CurationConfig(),
+            display_config=DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf"),
+        )
+        assert result.manifest["count"] == 1
+        assert (output_dir / MANIFEST_NAME).is_file()
+        entry = catalog.get("2026/Trip/sunset.jpg")
+        assert entry is not None
+        assert entry.show_count == 1
+        assert entry.last_shown_at is not None
+
+
+def test_publishers_modules_have_no_cli_or_ml_imports() -> None:
+    pub_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "publishers"
+    forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")
+    for py_file in sorted(pub_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not any(
+                        alias.name == f or alias.name.startswith(f"{f}.") for f in forbidden
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not any(
+                    node.module == f or node.module.startswith(f"{f}.") for f in forbidden
+                )
