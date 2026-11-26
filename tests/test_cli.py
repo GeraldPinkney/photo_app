@@ -519,3 +519,145 @@ def test_cli_publish_refuses_empty_and_shrunken_deck_and_supports_escape_hatch(
     assert rc_teardown == 0
     assert err_teardown.getvalue() == ""
     assert not (out_dir / existing_jpgs[0]).exists()
+
+
+def test_cli_publish_reports_skipped_collections_in_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import httpx
+
+    from photo_app import cli as cli_mod
+    from photo_app.sources.nextcloud import NextcloudConfig, NextcloudWebDAVSource
+
+    # Prepare one synthetic JPEG large and sharp enough to pass Stage 1 quality checks
+    img_buf = io.BytesIO()
+    img = Image.new("RGB", (1920, 1200), (40, 120, 200))
+    draw = ImageDraw.Draw(img)
+    for x in range(0, 1920, 32):
+        draw.line([(x, 0), (x, 1200)], fill=(230, 200, 80), width=4)
+    img.save(img_buf, format="JPEG", quality=90)
+    jpeg_bytes = img_buf.getvalue()
+
+    dav_root = "/remote.php/dav/files/alice/Photos/"
+
+    def _xml(
+        href_self: str,
+        cols: Sequence[str] = (),
+        files: Sequence[str] = (),
+    ) -> str:
+        parts = [
+            f"<d:response><d:href>{href_self}</d:href>"
+            "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+        ]
+        for col in cols:
+            parts.append(
+                f"<d:response><d:href>{href_self}{col}/</d:href>"
+                "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>"
+                "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        for fname in files:
+            parts.append(
+                f"<d:response><d:href>{href_self}{fname}</d:href>"
+                "<d:propstat><d:prop>"
+                "<d:getetag>&quot;etag-1&quot;</d:getetag>"
+                f"<d:getcontentlength>{len(jpeg_bytes)}</d:getcontentlength>"
+                "<d:getlastmodified>Thu, 15 May 2026 10:00:00 GMT</d:getlastmodified>"
+                "<d:resourcetype/></d:prop>"
+                "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        return (
+            f'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{"".join(parts)}</d:multistatus>'
+        )
+
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        requested_paths.append(path)
+        if request.method == "PROPFIND":
+            if path == dav_root:
+                return httpx.Response(
+                    207,
+                    text=_xml(dav_root, cols=[".idea", "Locked", "Ok1", "Ok2", "Ok3"]),
+                )
+            if path == f"{dav_root}Locked/":
+                return httpx.Response(403, text="<html>403 Forbidden</html>")
+            if path == f"{dav_root}Ok1/":
+                return httpx.Response(207, text=_xml(path, files=["beach.jpg"]))
+            if path in (f"{dav_root}Ok2/", f"{dav_root}Ok3/"):
+                return httpx.Response(207, text=_xml(path))
+        if request.method == "GET" and path == f"{dav_root}Ok1/beach.jpg":
+            return httpx.Response(200, content=jpeg_bytes)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_cls = NextcloudWebDAVSource
+
+    def _patched_source(cfg: NextcloudConfig) -> NextcloudWebDAVSource:
+        return real_cls(cfg, client=httpx.Client(transport=transport))
+
+    monkeypatch.setattr(cli_mod, "NextcloudWebDAVSource", _patched_source)
+    monkeypatch.setenv("NEXTCLOUD_PHOTO_URL", f"https://nc.example.test{dav_root}")
+    monkeypatch.setenv("NEXTCLOUD_PHOTO_USER", "alice")
+    monkeypatch.setenv("NEXTCLOUD_PHOTO_APP_PASSWORD", "secret")
+
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+
+    # Dry-run shows skipped_collections=1 and exits 0
+    out_dry = io.StringIO()
+    err_dry = io.StringIO()
+    rc_dry = run_cli(
+        [
+            "publish",
+            "--nextcloud",
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            "--dry-run",
+        ],
+        stdout=out_dry,
+        stderr=err_dry,
+    )
+    assert rc_dry == 0
+    assert err_dry.getvalue() == ""
+    assert "skipped_collections=1" in out_dry.getvalue()
+    assert not any(".idea" in p for p in requested_paths)
+
+    # Real publish exits 0, shows skipped_collections=1, and writes manifest.json errors
+    out_real = io.StringIO()
+    err_real = io.StringIO()
+    rc_real = run_cli(
+        [
+            "publish",
+            "--nextcloud",
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+        ],
+        stdout=out_real,
+        stderr=err_real,
+    )
+    assert rc_real == 0
+    assert err_real.getvalue() == ""
+    assert "skipped_collections=1" in out_real.getvalue()
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["count"] == 1
+    assert manifest["errors"] == [
+        {
+            "collection": "Locked",
+            "status": 403,
+            "error": "PROPFIND returned HTTP 403",
+        }
+    ]

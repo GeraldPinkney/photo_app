@@ -18,6 +18,7 @@ from photo_app.sources import (
     NextcloudWebDAVSource,
     PhotoSource,
     ShrinkageGuardError,
+    SkippedCollection,
     SourcePhoto,
     SyncError,
     acquire_sync_lock,
@@ -429,6 +430,197 @@ def test_local_folder_source_and_utc_log_formatting(tmp_path: Path) -> None:
         )
         == "2026-06-01T09:05:03Z [ERROR] PROPFIND failed"
     )
+
+
+def _propfind_xml(
+    collection_path: str,
+    *,
+    subdirs: tuple[str, ...] = (),
+    files: tuple[str, ...] = (),
+) -> bytes:
+    base = collection_path.rstrip("/") + "/"
+    responses = [
+        f"""  <d:response>
+    <d:href>{base}</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>"""
+    ]
+    for sub in subdirs:
+        sub_href = f"{base}{sub.strip('/')}/"
+        responses.append(
+            f"""  <d:response>
+    <d:href>{sub_href}</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>"""
+        )
+    for fname in files:
+        file_href = f"{base}{fname.lstrip('/')}"
+        responses.append(
+            f"""  <d:response>
+    <d:href>{file_href}</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"{fname}-etag"</d:getetag>
+        <d:getcontentlength>1024</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>"""
+        )
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<d:multistatus xmlns:d="DAV:">\n' + "\n".join(responses) + "\n</d:multistatus>\n"
+    )
+    return body.encode("utf-8")
+
+
+def _build_url_map_transport(
+    routes: dict[str, tuple[int, bytes]],
+    requested_paths: list[str],
+) -> httpx.MockTransport:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path in routes:
+            status, payload = routes[request.url.path]
+            return httpx.Response(status, content=payload)
+        return httpx.Response(404, content=b"Not Found")
+
+    return httpx.MockTransport(_handler)
+
+
+def test_nextcloud_skips_dot_directories_without_requesting_them() -> None:
+    root = "/remote.php/dav/files/kiosk/Photos/"
+    requested: list[str] = []
+    routes = {
+        root: (
+            207,
+            _propfind_xml(
+                root,
+                subdirs=(".idea", ".git", "Album"),
+                files=("root.jpg",),
+            ),
+        ),
+        f"{root}Album/": (
+            207,
+            _propfind_xml(
+                f"{root}Album/",
+                subdirs=(".hidden_nested",),
+                files=("ok.jpg",),
+            ),
+        ),
+        # If the crawler ever requested .idea/ or .git/ it would hit 403!
+        f"{root}.idea/": (403, b"<html>403 Forbidden</html>"),
+        f"{root}.git/": (403, b"<html>403 Forbidden</html>"),
+        f"{root}Album/.hidden_nested/": (403, b"<html>403 Forbidden</html>"),
+    }
+
+    with httpx.Client(transport=_build_url_map_transport(routes, requested)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        listing = source.list_photos()
+
+    assert [p.rel_path for p in listing.photos] == ["Album/ok.jpg", "root.jpg"]
+    assert listing.skipped_collections == ()
+    assert not any("/." in path for path in requested)
+
+
+@pytest.mark.parametrize("soft_status", [403, 404, 423])
+def test_nextcloud_soft_skips_unreadable_child_subtree_and_keeps_siblings(
+    soft_status: int,
+) -> None:
+    root = "/remote.php/dav/files/kiosk/Photos/"
+    requested: list[str] = []
+    logs: list[str] = []
+    # 5 collections total (root + 4 children): 1 unreadable = 20% (within <= 20% guard)
+    routes = {
+        root: (
+            207,
+            _propfind_xml(
+                root,
+                subdirs=("Locked", "Ok1", "Ok2", "Ok3"),
+                files=("root.jpg",),
+            ),
+        ),
+        f"{root}Locked/": (soft_status, b"<html>denied</html>"),
+        f"{root}Ok1/": (207, _propfind_xml(f"{root}Ok1/", files=("a.jpg",))),
+        f"{root}Ok2/": (207, _propfind_xml(f"{root}Ok2/", files=("b.jpg",))),
+        f"{root}Ok3/": (207, _propfind_xml(f"{root}Ok3/", files=("c.jpg",))),
+    }
+
+    with httpx.Client(transport=_build_url_map_transport(routes, requested)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client, log=logs.append)
+        listing = source.list_photos()
+
+    assert [p.rel_path for p in listing.photos] == [
+        "Ok1/a.jpg",
+        "Ok2/b.jpg",
+        "Ok3/c.jpg",
+        "root.jpg",
+    ]
+    assert listing.collections_visited == 5
+    assert listing.skipped_collections == (
+        SkippedCollection(collection="Locked", status=soft_status),
+    )
+    assert len(logs) == 1
+    assert str(soft_status) in logs[0]
+    assert "Locked" in logs[0]
+
+
+@pytest.mark.parametrize("root_status", [401, 403, 500])
+def test_nextcloud_root_collection_errors_remain_fatal(root_status: int) -> None:
+    root = "/remote.php/dav/files/kiosk/Photos/"
+    requested: list[str] = []
+    routes = {root: (root_status, b"denied")}
+
+    with httpx.Client(transport=_build_url_map_transport(routes, requested)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        with pytest.raises(SyncError, match=f"HTTP {root_status}"):
+            source.list_photos()
+    assert len(requested) == 1
+
+
+@pytest.mark.parametrize("fatal_child_status", [401, 500, 503])
+def test_nextcloud_child_auth_and_5xx_errors_remain_fatal(fatal_child_status: int) -> None:
+    root = "/remote.php/dav/files/kiosk/Photos/"
+    requested: list[str] = []
+    routes = {
+        root: (207, _propfind_xml(root, subdirs=("Broken", "Ok1", "Ok2", "Ok3"))),
+        f"{root}Broken/": (fatal_child_status, b"server error"),
+        f"{root}Ok1/": (207, _propfind_xml(f"{root}Ok1/", files=("a.jpg",))),
+        f"{root}Ok2/": (207, _propfind_xml(f"{root}Ok2/", files=("b.jpg",))),
+        f"{root}Ok3/": (207, _propfind_xml(f"{root}Ok3/", files=("c.jpg",))),
+    }
+
+    with httpx.Client(transport=_build_url_map_transport(routes, requested)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        with pytest.raises(SyncError, match=f"HTTP {fatal_child_status}"):
+            source.list_photos()
+
+
+def test_nextcloud_aborts_via_error_rate_guard_when_over_20_percent_collections_unreadable() -> (
+    None
+):
+    root = "/remote.php/dav/files/kiosk/Photos/"
+    requested: list[str] = []
+    # 5 collections total (root + 4 children): 2 unreadable = 40% (> 20% guard!)
+    routes = {
+        root: (207, _propfind_xml(root, subdirs=("Bad1", "Bad2", "Ok1", "Ok2"))),
+        f"{root}Bad1/": (403, b"forbidden"),
+        f"{root}Bad2/": (403, b"forbidden"),
+        f"{root}Ok1/": (207, _propfind_xml(f"{root}Ok1/", files=("a.jpg",))),
+        f"{root}Ok2/": (207, _propfind_xml(f"{root}Ok2/", files=("b.jpg",))),
+    }
+
+    with httpx.Client(transport=_build_url_map_transport(routes, requested)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client, log=lambda _: None)
+        with pytest.raises(ErrorRateGuardError, match=">20%"):
+            source.list_photos()
 
 
 def test_sources_modules_have_no_cli_or_ml_imports() -> None:

@@ -20,7 +20,14 @@ from urllib.parse import unquote, urljoin, urlparse
 import httpx
 
 from photo_app.models import PhotoFingerprint
-from photo_app.sources.base import SourceListing, SourcePhoto, SyncError, format_utc_log
+from photo_app.sources.base import (
+    SkippedCollection,
+    SourceListing,
+    SourcePhoto,
+    SyncError,
+    check_error_rate_guard,
+    format_utc_log,
+)
 
 DAV_NS = "{DAV:}"
 PROPFIND_BODY = (
@@ -37,6 +44,7 @@ PROPFIND_BODY = (
 
 WEBDAV_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 HEIC_EXTENSION = ".heic"
+SOFT_COLLECTION_ERROR_STATUSES: frozenset[int] = frozenset({403, 404, 423})
 DEFAULT_DOWNLOAD_CHUNK_SIZE = 65536
 DEFAULT_PROPFIND_MAX_ATTEMPTS = 3
 DEFAULT_PROPFIND_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 20.0)
@@ -181,6 +189,9 @@ def parse_propfind(
         resourcetype = prop.find(f"{DAV_NS}resourcetype")
         is_dir = resourcetype is not None and resourcetype.find(f"{DAV_NS}collection") is not None
         if is_dir:
+            dir_parts = PurePosixPath(rel_path.rstrip("/")).parts
+            if any(part.startswith(".") for part in dir_parts):
+                continue
             subdirs.append(resolved_url.rstrip("/") + "/")
             continue
 
@@ -270,7 +281,12 @@ class NextcloudWebDAVSource:
     ) -> None:
         self.close()
 
-    def _propfind_with_retry(self, collection_url: str) -> httpx.Response:
+    def _propfind_with_retry(
+        self,
+        collection_url: str,
+        *,
+        allow_soft_statuses: bool = False,
+    ) -> httpx.Response:
         headers = {
             "Depth": "1",
             "Content-Type": "application/xml; charset=utf-8",
@@ -304,7 +320,10 @@ class NextcloudWebDAVSource:
                 self._sleep(delay)
                 continue
 
-            # HTTP status errors (401, 404, 500, 507, etc.) fail immediately without retrying.
+            if allow_soft_statuses and resp.status_code in SOFT_COLLECTION_ERROR_STATUSES:
+                return resp
+
+            # HTTP status errors (401, root 403/404, 5xx, etc.) fail immediately without retrying.
             if resp.status_code not in (200, 207):
                 raise SyncError(f"PROPFIND {collection_url} returned HTTP {resp.status_code}")
             return resp
@@ -317,19 +336,35 @@ class NextcloudWebDAVSource:
         """Walk Nextcloud collections via BFS ``Depth: 1`` PROPFIND requests."""
         base_url = self._config.base_url
         base_path = unquote(urlparse(base_url).path).rstrip("/") + "/"
-        queue: deque[str] = deque([base_url])
+        queue: deque[tuple[str, bool]] = deque([(base_url, True)])
         visited: set[str] = set()
         discovered: list[SourcePhoto] = []
         skipped_heic_total = 0
+        skipped_collections: list[SkippedCollection] = []
+        collections_visited = 0
 
         while queue:
-            col_url = queue.popleft()
+            col_url, is_root = queue.popleft()
             norm_path = unquote(urlparse(col_url).path).rstrip("/") + "/"
             if norm_path in visited:
                 continue
             visited.add(norm_path)
+            collections_visited += 1
 
-            resp = self._propfind_with_retry(col_url)
+            resp = self._propfind_with_retry(col_url, allow_soft_statuses=not is_root)
+            if not is_root and resp.status_code in SOFT_COLLECTION_ERROR_STATUSES:
+                rel_col = (_rel_path_under(norm_path, base_path) or col_url).strip("/")
+                self._log(
+                    format_utc_log(
+                        f"PROPFIND {rel_col!r} returned HTTP {resp.status_code}; skipping subtree",
+                        level="WARNING",
+                    )
+                )
+                skipped_collections.append(
+                    SkippedCollection(collection=rel_col, status=resp.status_code)
+                )
+                continue
+
             subdirs, photos, skipped_heic = parse_propfind(
                 resp.content,
                 col_url,
@@ -343,10 +378,21 @@ class NextcloudWebDAVSource:
             for sub in subdirs:
                 sub_norm = unquote(urlparse(sub).path).rstrip("/") + "/"
                 if sub_norm not in visited:
-                    queue.append(sub)
+                    queue.append((sub, False))
+
+        check_error_rate_guard(
+            len(skipped_collections),
+            collections_visited,
+            unit="collections",
+        )
 
         discovered.sort(key=lambda photo: photo.rel_path)
-        return SourceListing(photos=tuple(discovered), skipped_heic=skipped_heic_total)
+        return SourceListing(
+            photos=tuple(discovered),
+            skipped_heic=skipped_heic_total,
+            skipped_collections=tuple(skipped_collections),
+            collections_visited=collections_visited,
+        )
 
     def fetch_bytes(self, photo: SourcePhoto) -> bytes:
         """Stream-download ``photo`` from Nextcloud via HTTP GET into memory."""
