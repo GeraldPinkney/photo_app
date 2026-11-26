@@ -11,6 +11,10 @@ dependencies = [
 heic = [
     "pillow-heif>=0.18",
 ]
+onnx = [
+    "onnxruntime>=1.19",
+    "numpy>=1.26",
+]
 
 [project.scripts]
 photo-app = "photo_app.cli:main"
@@ -32,6 +36,10 @@ packages = ["src/photo_app"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: opt-in slow tests (e.g. real model inference)",
+    "onnx: opt-in tests requiring onnxruntime and local model weights",
+]
 
 [tool.mypy]
 python_version = "3.12"

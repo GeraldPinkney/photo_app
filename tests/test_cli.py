@@ -279,3 +279,73 @@ def test_core_modules_never_import_cli() -> None:
                 for alias in node.names:
                     if alias.name == "cli":
                         pytest.fail(f"{py_file} must not import cli")
+
+
+def test_cli_models_list_and_verify_subcommands(tmp_path: Path) -> None:
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(["models", "list"], stdout=out, stderr=err)
+    assert rc == 0
+    assert err.getvalue() == ""
+    assert "clip-vit-b32-int8" in out.getvalue()
+    assert "mobileclip2-s0-vision" in out.getvalue()
+
+    # Verify against empty models dir reports missing and returns non-zero
+    out_v = io.StringIO()
+    err_v = io.StringIO()
+    rc_v = run_cli(
+        ["models", "verify", "clip-vit-b32-int8", "--models-dir", str(tmp_path)],
+        stdout=out_v,
+        stderr=err_v,
+    )
+    assert rc_v == 1
+    assert "MISSING" in out_v.getvalue()
+
+
+def test_cli_calibrate_subcommand_outputs_report(tmp_path: Path) -> None:
+    photos_dir = tmp_path / "photos"
+    _write_jpeg(photos_dir / "beach.jpg", (64, 64))
+    _write_jpeg(photos_dir / "receipt.jpg", (64, 64))
+    golden_csv = tmp_path / "golden.csv"
+    golden_csv.write_text(
+        "rel_path,expected_exclude,expected_category\nbeach.jpg,false,travel\nreceipt.jpg,true,\n",
+        encoding="utf-8",
+    )
+
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [
+            "calibrate",
+            str(golden_csv),
+            "--photos-dir",
+            str(photos_dir),
+            "--labels",
+            "travel,family",
+            "--exclusions",
+            "receipt",
+        ],
+        classifier=_FakeClassifier(),
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0
+    assert err.getvalue() == ""
+    rendered = out.getvalue()
+    assert "Calibration Report (fake-cli-v1)" in rendered
+    assert "Precision: 100.0%" in rendered
+    assert "Recall: 100.0%" in rendered
+    assert "Category Accuracy: 1/1 (100.0%)" in rendered
+
+
+def test_cli_onnx_model_flag_requires_embeddings_file(tmp_path: Path) -> None:
+    _write_jpeg(tmp_path / "a.jpg", (64, 64))
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [str(tmp_path), "--onnx-model", str(tmp_path / "vision.onnx")],
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 2
+    assert "--embeddings" in err.getvalue()
