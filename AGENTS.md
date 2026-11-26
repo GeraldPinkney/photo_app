@@ -49,4 +49,8 @@ Before considering a code change complete:
 1. Run `uv run ruff check .`, `uv run ruff format --check .`, and `uv run mypy src tests` with zero errors.
 2. Run `uv run pytest` and confirm all tests pass.
 3. Keep changes scoped to the active issue and commit them locally on the issue branch so the git working tree is clean and reviewable.
-4. Provide a brief handoff listing changes mapped to acceptance criteria, verification results, and any follow-up issues logged.
+4. Provide a brief handoff containing:
+   - Changes mapped to each acceptance criterion and automated verification results.
+   - A **Human-Reviewable Check** showing a concrete command and actual user-visible output (e.g., CLI/log/manifest/rendered output or diff) demonstrating the new behavior directly, not just test pass counts.
+   - A **Plan vs. Execution Delta** explicitly highlighting any deviation, unexpected catch, or scope adjustment relative to the approved plan (or stating `None — implemented as planned`).
+   - Any follow-up issues logged.
