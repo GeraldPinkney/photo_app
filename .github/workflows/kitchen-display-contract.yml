@@ -1,0 +1,104 @@
+name: kitchen-display Schema-2 Contract
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/photo_app/publishers/**"
+      - "src/photo_app/renderer.py"
+      - ".github/workflows/kitchen-display-contract.yml"
+  pull_request:
+    paths:
+      - "src/photo_app/publishers/**"
+      - "src/photo_app/renderer.py"
+      - ".github/workflows/kitchen-display-contract.yml"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  contract-check:
+    name: Validate schema-2 manifest against kitchen-display
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Fetch kitchen-display contract files
+        run: |
+          mkdir -p /tmp/kd-contract
+          curl -fsSL \
+            https://raw.githubusercontent.com/GeraldPinkney/kitchen-display/main/tests/fixtures/photo_manifest.json \
+            -o /tmp/kd-contract/photo_manifest.json
+          curl -fsSL \
+            https://raw.githubusercontent.com/GeraldPinkney/kitchen-display/main/kiosk/photo.html \
+            -o /tmp/kd-contract/photo.html
+
+      - name: Validate generated schema-2 manifest against kitchen-display contract
+        run: |
+          uv run python - <<'PY'
+          import json
+          import tempfile
+          from datetime import date, datetime
+          from pathlib import Path
+          from PIL import Image
+
+          from photo_app.catalog import PhotoCatalog
+          from photo_app.publishers import sync_and_publish, validate_schema2_manifest
+          from photo_app.renderer import DisplayConfig
+          from photo_app.sources import LocalFolderSource
+
+          kd_fixture = json.loads(Path("/tmp/kd-contract/photo_manifest.json").read_text(encoding="utf-8"))
+          kd_html = Path("/tmp/kd-contract/photo.html").read_text(encoding="utf-8")
+
+          # 1. Confirm photo_app's validator accepts kitchen-display's canonical fixture.
+          validate_schema2_manifest(kd_fixture)
+
+          # 2. Generate a live manifest via photo_app and verify contract parity.
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              lib = root / "lib"
+              (lib / "2026" / "Trip").mkdir(parents=True)
+              img = Image.new("RGB", (1920, 1200), (60, 120, 180))
+              img.save(lib / "2026" / "Trip" / "sample.jpg", format="JPEG")
+              img.close()
+
+              out_dir = root / "out"
+              with PhotoCatalog(root / "catalog.db", cache_dir=root / "cache") as catalog:
+                  res = sync_and_publish(
+                      source=LocalFolderSource(lib),
+                      catalog=catalog,
+                      output_dir=out_dir,
+                      origin="contract-ci.example.test",
+                      today=date(2026, 6, 20),
+                      display_config=DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf"),
+                  )
+              generated = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+              validate_schema2_manifest(generated)
+
+              # Verify every top-level and selection key present in kitchen-display's fixture exists.
+              assert set(kd_fixture.keys()).issubset(generated.keys())
+              assert set(kd_fixture["selection"].keys()).issubset(generated["selection"].keys())
+              assert set(kd_fixture["selection"]["rejected"].keys()).issubset(
+                  generated["selection"]["rejected"].keys()
+              )
+              # Verify kiosk/photo.html still consumes photos/manifest.json + generated_at + items[].name.
+              assert "photos/manifest.json" in kd_html
+              assert "data.generated_at" in kd_html
+              assert "item.name" in kd_html
+              assert generated["count"] == 1
+              assert (out_dir / generated["items"][0]["name"]).is_file()
+          print("Cross-repo kitchen-display schema-2 contract check passed!")
+          PY

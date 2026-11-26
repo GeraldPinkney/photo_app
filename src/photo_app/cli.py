@@ -8,7 +8,9 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
+from urllib.parse import urlparse
 
+from photo_app.catalog import PhotoCatalog
 from photo_app.classifiers.base import Classifier
 from photo_app.classifiers.calibration import (
     evaluate_golden_set,
@@ -24,6 +26,14 @@ from photo_app.classifiers.onnx_clip import (
 )
 from photo_app.models import ClassificationResult, PhotoAnalysis
 from photo_app.pipeline import PhotoPipeline
+from photo_app.publishers import RemoteTarget, sync_and_publish
+from photo_app.sources import (
+    LocalFolderSource,
+    NextcloudConfig,
+    NextcloudWebDAVSource,
+    PhotoSource,
+    load_env_file,
+)
 
 
 def parse_csv_labels(values: Sequence[str] | None) -> tuple[str, ...]:
@@ -448,6 +458,185 @@ def _run_calibrate_cli(
     return 0
 
 
+def build_publish_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for ``photo-app publish``."""
+    parser = argparse.ArgumentParser(
+        prog="photo-app publish",
+        description="Sync, curate, render 1920x1200 slides, and publish to kitchen-display.",
+    )
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument(
+        "--source-dir",
+        type=Path,
+        default=None,
+        help="Local photo directory to sync and publish.",
+    )
+    source_group.add_argument(
+        "--nextcloud",
+        action="store_true",
+        help="Read photos from Nextcloud WebDAV (using NEXTCLOUD_PHOTO_* env vars).",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional KEY=VALUE env file loaded before reading NEXTCLOUD_PHOTO_* variables.",
+    )
+    parser.add_argument(
+        "--catalog-db",
+        type=Path,
+        default=Path("data/catalog.db"),
+        help="Path to the SQLite incremental catalog (default: data/catalog.db).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Path to normalized 1920 px JPEG cache (default: <catalog-db dir>/cache).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Local publish directory (or staging directory when --remote-target is set).",
+    )
+    parser.add_argument(
+        "--remote-target",
+        type=str,
+        default=None,
+        help="Optional SSH/rsync target '[user@]host[:remote_dir]' to push rendered slides.",
+    )
+    parser.add_argument(
+        "--ssh-identity",
+        type=Path,
+        default=None,
+        help="Optional SSH private key path for --remote-target.",
+    )
+    parser.add_argument(
+        "--ssh-port",
+        type=int,
+        default=None,
+        help="Optional SSH port for --remote-target.",
+    )
+    parser.add_argument(
+        "--verify-url",
+        type=str,
+        default=None,
+        help="Optional URL (e.g. http://<pi-host>:8788/photos/manifest.json) to verify HTTP 200.",
+    )
+    parser.add_argument(
+        "--include-heic",
+        action="store_true",
+        help="Include .heic files instead of skipping and counting them.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan publish actions and diff against existing manifest without mutating files.",
+    )
+    parser.add_argument("--labels", action="append", metavar="CSV", help="Candidate categories.")
+    parser.add_argument("--tags", action="append", metavar="CSV", help="Candidate scene tags.")
+    parser.add_argument(
+        "--exclusions", action="append", metavar="CSV", help="Semantic exclusion labels."
+    )
+    _add_onnx_arguments(parser)
+    return parser
+
+
+def _run_publish_cli(
+    argv: Sequence[str],
+    *,
+    classifier: Classifier | None,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    args = build_publish_parser().parse_args(list(argv))
+    resolved_clf, rc = _resolve_classifier(
+        injected=classifier,
+        onnx_model=args.onnx_model,
+        embeddings_path=args.embeddings,
+        model_preset=args.model_preset,
+        err=err,
+    )
+    if rc is not None:
+        return rc
+
+    remote_target: RemoteTarget | None = None
+    if args.remote_target:
+        try:
+            remote_target = RemoteTarget.parse(
+                args.remote_target,
+                identity_file=args.ssh_identity,
+                port=args.ssh_port,
+            )
+        except ValueError as exc:
+            err.write(f"Error: invalid --remote-target: {exc}\n")
+            return 2
+
+    nc_source: NextcloudWebDAVSource | None = None
+    source: PhotoSource
+    if args.nextcloud:
+        load_env_file(args.env_file)
+        try:
+            nc_cfg = NextcloudConfig.from_env(include_heic=args.include_heic)
+        except ValueError as exc:
+            err.write(f"Error: {exc}\n")
+            return 2
+        nc_source = NextcloudWebDAVSource(nc_cfg)
+        source = nc_source
+        parsed = urlparse(nc_cfg.base_url)
+        origin = parsed.hostname or parsed.netloc or "nextcloud"
+    else:
+        assert args.source_dir is not None
+        source = LocalFolderSource(args.source_dir, include_heic=args.include_heic)
+        origin = args.source_dir.name or "local"
+
+    try:
+        with PhotoCatalog(args.catalog_db, cache_dir=args.cache_dir) as catalog:
+            result = sync_and_publish(
+                source=source,
+                catalog=catalog,
+                output_dir=args.output_dir,
+                origin=origin,
+                classifier=resolved_clf,
+                categories=parse_csv_labels(args.labels),
+                tags=parse_csv_labels(args.tags),
+                exclusions=parse_csv_labels(args.exclusions),
+                remote_target=remote_target,
+                dry_run=args.dry_run,
+                verify_url=args.verify_url,
+            )
+    except Exception as exc:
+        err.write(f"Error: publish failed: {exc}\n")
+        return 1
+    finally:
+        if nc_source is not None:
+            nc_source.close()
+
+    if result.dry_run:
+        out.write(
+            f"DRY-RUN: {result.manifest['count']} slide(s) planned "
+            f"(render={result.rendered_count}, reuse={result.reused_count}, "
+            f"prune={len(result.pruned)})\n"
+        )
+        if result.diff is not None:
+            out.write(f"Diff: {result.diff.format_summary()}\n")
+        for action in result.actions:
+            out.write(f"  {action}\n")
+    else:
+        dest_desc = (
+            f"{remote_target.ssh_destination}:{remote_target.remote_dir}"
+            if remote_target is not None
+            else str(args.output_dir)
+        )
+        out.write(
+            f"Published {result.manifest['count']} slide(s) to {dest_desc} "
+            f"(rendered={result.rendered_count}, reused={result.reused_count}, "
+            f"pruned={len(result.pruned)})\n"
+        )
+    return 0
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -468,6 +657,8 @@ def run_cli(
         return _run_models_cli(raw_argv[1:], out=out, err=err)
     if raw_argv and raw_argv[0] == "calibrate":
         return _run_calibrate_cli(raw_argv[1:], classifier=classifier, out=out, err=err)
+    if raw_argv and raw_argv[0] == "publish":
+        return _run_publish_cli(raw_argv[1:], classifier=classifier, out=out, err=err)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)

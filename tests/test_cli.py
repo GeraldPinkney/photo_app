@@ -349,3 +349,53 @@ def test_cli_onnx_model_flag_requires_embeddings_file(tmp_path: Path) -> None:
     )
     assert rc == 2
     assert "--embeddings" in err.getvalue()
+
+
+def test_cli_publish_local_dry_run_and_real_publish(tmp_path: Path) -> None:
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "Cornwall" / "beach.jpg", (1920, 1200))
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+
+    # Dry run does not write manifest.json
+    out_dry = io.StringIO()
+    err_dry = io.StringIO()
+    rc_dry = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--dry-run",
+        ],
+        stdout=out_dry,
+        stderr=err_dry,
+    )
+    assert rc_dry == 0
+    assert err_dry.getvalue() == ""
+    assert "DRY-RUN" in out_dry.getvalue()
+    assert not (out_dir / "manifest.json").exists()
+
+    # Real local publish writes manifest.json and rendered slide
+    out_real = io.StringIO()
+    err_real = io.StringIO()
+    rc_real = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+        ],
+        stdout=out_real,
+        stderr=err_real,
+    )
+    assert rc_real == 0
+    assert err_real.getvalue() == ""
+    assert (out_dir / "manifest.json").is_file()
+    assert "Published 1 slide(s)" in out_real.getvalue()
