@@ -1,0 +1,137 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker-compose.yml"
+      - ".env.example"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "src/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-smoke:
+    name: Build & smoke-test Docker image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local linux/amd64 image for smoke testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: photo-app:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run non-root container smoke tests
+        run: |
+          set -euo pipefail
+          # 1. Non-root user check
+          uid="$(docker run --rm --entrypoint id photo-app:smoke -u)"
+          test "$uid" != "0"
+
+          # 2. Entrypoint help check
+          docker run --rm photo-app:smoke --help >/dev/null
+
+          # 3. Required runtime tools, fonts, and optional ML/HEIC packages
+          docker run --rm --entrypoint sh photo-app:smoke -c '
+            set -eu
+            ssh -V
+            rsync --version | head -n 1
+            test -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+            python -c "import onnxruntime, pillow_heif, PIL; print(\"runtime imports ok\")"
+          '
+
+          # 4. Synthetic photo-app publish --dry-run and local publish on a mounted volume
+          tmp_dir="$(mktemp -d)"
+          cleanup() {
+            docker run --rm -v "$tmp_dir:/work" --entrypoint sh photo-app:smoke -c 'rm -rf /work/* /work/.[!.]*' || true
+            rm -rf "$tmp_dir"
+          }
+          trap cleanup EXIT
+          chmod 777 "$tmp_dir"
+          docker run --rm -v "$tmp_dir:/work" --entrypoint python photo-app:smoke -c '
+          from pathlib import Path
+          from PIL import Image
+          lib = Path("/work/lib/2026/Test")
+          lib.mkdir(parents=True, exist_ok=True)
+          Image.new("RGB", (1920, 1200), (40, 120, 180)).save(lib / "sample.jpg", format="JPEG")
+          '
+          docker run --rm -v "$tmp_dir:/work" photo-app:smoke \
+            publish \
+            --source-dir /work/lib \
+            --catalog-db /work/catalog.db \
+            --output-dir /work/out \
+            --dry-run
+          test ! -f "$tmp_dir/out/manifest.json"
+          docker run --rm -v "$tmp_dir:/work" photo-app:smoke \
+            publish \
+            --source-dir /work/lib \
+            --catalog-db /work/catalog.db \
+            --output-dir /work/out
+          test -f "$tmp_dir/out/manifest.json"
+
+      - name: Verify linux/arm64 build on PRs (without pushing)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
