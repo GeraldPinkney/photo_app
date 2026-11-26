@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Python photo classifier starter project configured for Antigravity."
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.27",
     "pillow>=10.4",
 ]
 
