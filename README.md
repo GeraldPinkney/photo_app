@@ -49,6 +49,7 @@ Nextcloud Photos (local mount/sync or WebDAV w/ safety guards) [#8]
 ```
 
 See [docs/architecture.md](docs/architecture.md) for full architectural decisions, RAM budgets, module boundaries, and testing rules.
+See [docs/boundary.md](docs/boundary.md) for the producer/consumer split with `kitchen-display`: who owns discovery, curation, rendering, the manifest, serving and screen-off, and how a contract change is sequenced.
 
 ## Roadmap (Recommended Execution Order)
 
