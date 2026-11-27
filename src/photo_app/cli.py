@@ -105,6 +105,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated semantic exclusion labels (e.g. receipt,screenshot).",
     )
     parser.add_argument(
+        "--allow-unclassified-filters",
+        action="store_true",
+        help=(
+            "Allow --labels/--tags/--exclusions without a Stage 2 classifier "
+            "(semantic filtering will remain off)."
+        ),
+    )
+    parser.add_argument(
         "--no-recursive",
         action="store_true",
         help="Scan only the top-level directory without descending into subdirectories.",
@@ -379,6 +387,35 @@ def _resolve_classifier(
     )
 
 
+def _validate_classifier_filters(
+    *,
+    classifier: Classifier | None,
+    categories: Sequence[str],
+    tags: Sequence[str],
+    exclusions: Sequence[str],
+    allow_unclassified_filters: bool,
+    err: TextIO,
+) -> int | None:
+    if classifier is not None or allow_unclassified_filters:
+        return None
+    supplied: list[str] = []
+    if categories:
+        supplied.append("--labels")
+    if tags:
+        supplied.append("--tags")
+    if exclusions:
+        supplied.append("--exclusions")
+    if not supplied:
+        return None
+    flags_str = ", ".join(supplied)
+    verb = "requires" if len(supplied) == 1 else "require"
+    err.write(
+        f"Error: {flags_str} {verb} a classifier (--onnx-model and --embeddings); "
+        "pass both or add --allow-unclassified-filters to run with semantic filtering off.\n"
+    )
+    return 2
+
+
 def _run_models_cli(argv: Sequence[str], *, out: TextIO, err: TextIO) -> int:
     args = build_models_parser().parse_args(list(argv))
     if args.action == "list":
@@ -557,6 +594,14 @@ def build_publish_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exclusions", action="append", metavar="CSV", help="Semantic exclusion labels."
     )
+    parser.add_argument(
+        "--allow-unclassified-filters",
+        action="store_true",
+        help=(
+            "Allow --labels/--tags/--exclusions without a Stage 2 classifier "
+            "(semantic filtering will remain off)."
+        ),
+    )
     _add_onnx_arguments(parser)
     return parser
 
@@ -582,6 +627,20 @@ def _run_publish_cli(
     )
     if rc is not None:
         return rc
+
+    categories = parse_csv_labels(args.labels)
+    tags = parse_csv_labels(args.tags)
+    exclusions = parse_csv_labels(args.exclusions)
+    filter_rc = _validate_classifier_filters(
+        classifier=resolved_clf,
+        categories=categories,
+        tags=tags,
+        exclusions=exclusions,
+        allow_unclassified_filters=args.allow_unclassified_filters,
+        err=err,
+    )
+    if filter_rc is not None:
+        return filter_rc
 
     remote_target: RemoteTarget | None = None
     if args.remote_target:
@@ -621,9 +680,9 @@ def _run_publish_cli(
                 output_dir=args.output_dir,
                 origin=origin,
                 classifier=resolved_clf,
-                categories=parse_csv_labels(args.labels),
-                tags=parse_csv_labels(args.tags),
-                exclusions=parse_csv_labels(args.exclusions),
+                categories=categories,
+                tags=tags,
+                exclusions=exclusions,
                 remote_target=remote_target,
                 dry_run=args.dry_run,
                 min_slides=args.min_slides,
@@ -637,6 +696,10 @@ def _run_publish_cli(
         if nc_source is not None:
             nc_source.close()
 
+    semantic_filters = result.manifest["selection"].get(
+        "semantic_filters",
+        "on" if resolved_clf is not None else "off",
+    )
     skipped_part = (
         f", skipped_collections={len(result.skipped_collections)}"
         if result.skipped_collections
@@ -646,7 +709,7 @@ def _run_publish_cli(
         out.write(
             f"DRY-RUN: {result.manifest['count']} slide(s) planned "
             f"(render={result.rendered_count}, reuse={result.reused_count}, "
-            f"prune={len(result.pruned)}{skipped_part})\n"
+            f"prune={len(result.pruned)}, semantic_filters={semantic_filters}{skipped_part})\n"
         )
         if result.guard is not None and not result.guard.allowed:
             out.write(f"DRY-RUN WOULD REFUSE: {result.guard.reason}\n")
@@ -663,7 +726,7 @@ def _run_publish_cli(
         out.write(
             f"Published {result.manifest['count']} slide(s) to {dest_desc} "
             f"(rendered={result.rendered_count}, reused={result.reused_count}, "
-            f"pruned={len(result.pruned)}{skipped_part})\n"
+            f"pruned={len(result.pruned)}, semantic_filters={semantic_filters}{skipped_part})\n"
         )
     return 0
 
@@ -704,11 +767,25 @@ def run_cli(
     if rc is not None:
         return rc
 
+    categories = parse_csv_labels(args.labels)
+    tags = parse_csv_labels(args.tags)
+    exclusions = parse_csv_labels(args.exclusions)
+    filter_rc = _validate_classifier_filters(
+        classifier=resolved_clf,
+        categories=categories,
+        tags=tags,
+        exclusions=exclusions,
+        allow_unclassified_filters=args.allow_unclassified_filters,
+        err=err,
+    )
+    if filter_rc is not None:
+        return filter_rc
+
     pipeline = PhotoPipeline(
         classifier=resolved_clf,
-        categories=parse_csv_labels(args.labels),
-        tags=parse_csv_labels(args.tags),
-        exclusions=parse_csv_labels(args.exclusions),
+        categories=categories,
+        tags=tags,
+        exclusions=exclusions,
         skip_stage2_if_rejected=args.skip_rejected,
     )
 

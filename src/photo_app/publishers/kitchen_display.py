@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from PIL import Image
@@ -67,6 +67,7 @@ _REQUIRED_SELECTION_KEYS = frozenset(
     {"photos", "admitted", "rejected", "slides", "days_covered", "days_total", "undated"}
 )
 _VALID_KINDS = frozenset({"single", "pair", "backdrop"})
+_VALID_SEMANTIC_FILTERS = frozenset({"on", "off"})
 
 
 class PublishError(RuntimeError):
@@ -349,6 +350,7 @@ def build_manifest_payload(
     candidates: Sequence[CuratorCandidate],
     selection: Selection,
     items: Sequence[Mapping[str, Any]],
+    semantic_filters: Literal["on", "off"] = "off",
     generated_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Assemble a ``schema: 2`` ``manifest.json`` payload compatible with ``kiosk/photo.html``."""
@@ -378,6 +380,7 @@ def build_manifest_payload(
             "days_covered": selection.days_covered,
             "days_total": selection.days_total,
             "undated": undated_slides,
+            "semantic_filters": semantic_filters,
         },
         "items": [dict(item) for item in items],
     }
@@ -411,6 +414,10 @@ def validate_schema2_manifest(payload: Mapping[str, Any]) -> None:
         val = selection[key]
         if not _is_non_bool_int(val) or int(val) < 0:
             raise ValueError(f"manifest.selection.{key} must be a non-negative integer")
+    if "semantic_filters" in selection:
+        sf = selection["semantic_filters"]
+        if not isinstance(sf, str) or sf not in _VALID_SEMANTIC_FILTERS:
+            raise ValueError(f"manifest.selection.semantic_filters invalid: {sf!r}")
     rejected = selection["rejected"]
     if not isinstance(rejected, Mapping):
         raise ValueError("manifest.selection.rejected must be a mapping")
@@ -546,6 +553,7 @@ def publish_local(
     prior_errors: Sequence[Mapping[str, Any]] = (),
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     include_semantic_fields: bool = True,
+    semantic_filters: Literal["on", "off"] = "off",
     dry_run: bool = False,
     min_slides: int = 1,
     allow_empty_deck: bool = False,
@@ -671,6 +679,7 @@ def publish_local(
         candidates=candidates,
         selection=selection,
         items=items,
+        semantic_filters=semantic_filters,
         generated_at=generated_at,
     )
     validate_schema2_manifest(payload)
@@ -746,6 +755,7 @@ def publish_remote(
     prior_errors: Sequence[Mapping[str, Any]] = (),
     display_config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
     include_semantic_fields: bool = True,
+    semantic_filters: Literal["on", "off"] = "off",
     dry_run: bool = False,
     min_slides: int = 1,
     allow_empty_deck: bool = False,
@@ -766,6 +776,7 @@ def publish_remote(
         prior_errors=prior_errors,
         display_config=display_config,
         include_semantic_fields=include_semantic_fields,
+        semantic_filters=semantic_filters,
         dry_run=dry_run,
         min_slides=min_slides,
         allow_empty_deck=allow_empty_deck,
@@ -1022,6 +1033,7 @@ def sync_and_publish(
             buckets_count=effective_curation.day_order_buckets,
         )
 
+        semantic_filters: Literal["on", "off"] = "on" if classifier is not None else "off"
         if remote_target is not None:
             result = publish_remote(
                 staging_dir=output_dir,
@@ -1036,6 +1048,7 @@ def sync_and_publish(
                 skipped_collections=listing.skipped_collections,
                 prior_errors=sync_errors,
                 display_config=display_config,
+                semantic_filters=semantic_filters,
                 dry_run=dry_run,
                 min_slides=min_slides,
                 allow_empty_deck=allow_empty_deck,
@@ -1054,6 +1067,7 @@ def sync_and_publish(
                 skipped_collections=listing.skipped_collections,
                 prior_errors=sync_errors,
                 display_config=display_config,
+                semantic_filters=semantic_filters,
                 dry_run=dry_run,
                 min_slides=min_slides,
                 allow_empty_deck=allow_empty_deck,
