@@ -32,7 +32,14 @@ services:
       - /home/photoapp/.ssh/id_ed25519
       - --verify-url
       - ${PI_VERIFY_URL:-http://192.168.178.56:8788/photos/manifest.json}
-      - --labels
-      - ${PHOTO_APP_LABELS:-family,travel,pets,landscape}
-      - --exclusions
-      - ${PHOTO_APP_EXCLUSIONS:-receipt,document,screenshot,whiteboard}
+      - --min-slides
+      - ${PHOTO_APP_MIN_SLIDES:-50}
+      # Uncomment once Stage 2 ONNX weights and prompt embeddings are placed under /data/models:
+      # - --onnx-model
+      # - /data/models/clip-vit-b32-vision-int8.onnx
+      # - --embeddings
+      # - /data/models/embeddings.json
+      # - --labels
+      # - ${PHOTO_APP_LABELS:-family,travel,pets,landscape}
+      # - --exclusions
+      # - ${PHOTO_APP_EXCLUSIONS:-receipt,document,screenshot,whiteboard}

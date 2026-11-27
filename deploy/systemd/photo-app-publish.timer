@@ -1,0 +1,11 @@
+[Unit]
+Description=Run photo-app publish daily at 03:15 Europe/London
+
+[Timer]
+# Runs outside the kitchen-display Pi nightly reboot window (02:28-02:38).
+OnCalendar=*-*-* 03:15:00 Europe/London
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
