@@ -185,7 +185,9 @@ def test_build_and_validate_schema2_manifest_matches_kitchen_display_contract(
             "days_covered",
             "days_total",
             "undated",
+            "semantic_filters",
         }
+        assert payload["selection"]["semantic_filters"] == "off"
         # Contract validator accepts valid payload (including optional additive item fields)
         validate_schema2_manifest(payload)
 
@@ -759,6 +761,73 @@ def test_sync_and_publish_surfaces_skipped_collections_in_manifest_errors(tmp_pa
         err.get("collection") == "Locked" and err.get("status") == 403
         for err in result.manifest["errors"]
     )
+
+
+def test_sync_and_publish_records_semantic_filters_state_in_manifest(tmp_path: Path) -> None:
+    from photo_app.models import ClassificationResult
+
+    lib_dir = tmp_path / "library"
+    _save_jpeg(lib_dir / "2026" / "Trip" / "sunset.jpg", (1920, 1200), (200, 120, 40))
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+
+    class _SimpleClassifier:
+        @property
+        def model_version(self) -> str:
+            return "fake-pub-v1"
+
+        def classify(
+            self,
+            photo: Photo,
+            *,
+            categories: Sequence[str] = (),
+            tags: Sequence[str] = (),
+            exclusions: Sequence[str] = (),
+        ) -> ClassificationResult:
+            return ClassificationResult(
+                categories=("travel",),
+                scores={"travel": 0.9},
+                model_version=self.model_version,
+            )
+
+    # Without classifier -> semantic_filters == "off"
+    out_off = tmp_path / "pub_off"
+    with PhotoCatalog(tmp_path / "state_off" / "catalog.db") as catalog:
+        res_off = sync_and_publish(
+            source=LocalFolderSource(lib_dir),
+            catalog=catalog,
+            output_dir=out_off,
+            origin="local-off",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+        )
+    assert res_off.manifest["selection"]["semantic_filters"] == "off"
+    validate_schema2_manifest(res_off.manifest)
+
+    # With classifier -> semantic_filters == "on"
+    out_on = tmp_path / "pub_on"
+    with PhotoCatalog(tmp_path / "state_on" / "catalog.db") as catalog:
+        res_on = sync_and_publish(
+            source=LocalFolderSource(lib_dir),
+            catalog=catalog,
+            output_dir=out_on,
+            origin="local-on",
+            classifier=_SimpleClassifier(),
+            categories=("travel",),
+            today=date(2026, 6, 20),
+            display_config=cfg,
+        )
+    assert res_on.manifest["selection"]["semantic_filters"] == "on"
+    validate_schema2_manifest(res_on.manifest)
+
+    # Validator rejects invalid semantic_filters values while allowing legacy manifests without it
+    bad_payload = json.loads(json.dumps(res_on.manifest))
+    bad_payload["selection"]["semantic_filters"] = "maybe"
+    with pytest.raises(ValueError, match="semantic_filters"):
+        validate_schema2_manifest(bad_payload)
+
+    legacy_payload = json.loads(json.dumps(res_off.manifest))
+    del legacy_payload["selection"]["semantic_filters"]
+    validate_schema2_manifest(legacy_payload)
 
 
 def test_publishers_modules_have_no_cli_or_ml_imports() -> None:

@@ -661,3 +661,188 @@ def test_cli_publish_reports_skipped_collections_in_summary(
             "error": "PROPFIND returned HTTP 403",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("filter_args", "expected_flags"),
+    [
+        (["--exclusions", "document"], ["--exclusions"]),
+        (["--labels", "family,travel"], ["--labels"]),
+        (["--tags", "outdoor,sunny"], ["--tags"]),
+        (
+            ["--labels", "family", "--exclusions", "receipt,document"],
+            ["--labels", "--exclusions"],
+        ),
+    ],
+)
+def test_cli_publish_fails_fast_when_semantic_filters_lack_classifier(
+    tmp_path: Path,
+    filter_args: list[str],
+    expected_flags: list[str],
+) -> None:
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "Cornwall" / "beach.jpg", (1920, 1200))
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            *filter_args,
+        ],
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 2
+    assert out.getvalue() == ""
+    err_text = err.getvalue()
+    assert "--onnx-model" in err_text
+    assert "--embeddings" in err_text
+    assert "--allow-unclassified-filters" in err_text
+    for flag in expected_flags:
+        assert flag in err_text
+    assert not (out_dir / "manifest.json").exists()
+
+
+def test_cli_publish_allow_unclassified_filters_runs_and_reports_off(tmp_path: Path) -> None:
+    import json
+
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "Cornwall" / "beach.jpg", (1920, 1200))
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+
+    # Dry-run with opt-out flag succeeds and reports semantic_filters=off
+    out_dry = io.StringIO()
+    err_dry = io.StringIO()
+    rc_dry = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            "--exclusions",
+            "document",
+            "--allow-unclassified-filters",
+            "--dry-run",
+        ],
+        stdout=out_dry,
+        stderr=err_dry,
+    )
+    assert rc_dry == 0
+    assert err_dry.getvalue() == ""
+    assert "semantic_filters=off" in out_dry.getvalue()
+
+    # Real publish with opt-out succeeds, prints semantic_filters=off, and records it in manifest
+    out_real = io.StringIO()
+    err_real = io.StringIO()
+    rc_real = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            "--exclusions",
+            "document",
+            "--allow-unclassified-filters",
+        ],
+        stdout=out_real,
+        stderr=err_real,
+    )
+    assert rc_real == 0
+    assert err_real.getvalue() == ""
+    assert "semantic_filters=off" in out_real.getvalue()
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["selection"]["semantic_filters"] == "off"
+
+
+def test_cli_publish_with_injected_classifier_reports_on_and_applies_exclusions(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "Cornwall" / "beach.jpg", (1920, 1200))
+    _write_jpeg(lib_dir / "2026" / "Cornwall" / "receipt.jpg", (1920, 1200), flip=True)
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+    fake = _FakeClassifier()
+
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            "--labels",
+            "travel,family",
+            "--exclusions",
+            "receipt",
+        ],
+        classifier=fake,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0
+    assert err.getvalue() == ""
+    assert "semantic_filters=on" in out.getvalue()
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["selection"]["semantic_filters"] == "on"
+    assert manifest["count"] == 1
+    published_sources = [src for item in manifest["items"] for src in item["sources"]]
+    assert published_sources == ["2026/Cornwall/beach.jpg"]
+
+
+def test_cli_analyze_fails_fast_when_semantic_filters_lack_classifier_and_allows_opt_out(
+    tmp_path: Path,
+) -> None:
+    _write_jpeg(tmp_path / "beach.jpg", (1920, 1200))
+
+    out_fail = io.StringIO()
+    err_fail = io.StringIO()
+    rc_fail = run_cli(
+        [str(tmp_path), "--exclusions", "document"],
+        stdout=out_fail,
+        stderr=err_fail,
+    )
+    assert rc_fail == 2
+    assert "--onnx-model" in err_fail.getvalue()
+    assert "--embeddings" in err_fail.getvalue()
+
+    out_ok = io.StringIO()
+    err_ok = io.StringIO()
+    rc_ok = run_cli(
+        [str(tmp_path), "--exclusions", "document", "--allow-unclassified-filters"],
+        stdout=out_ok,
+        stderr=err_ok,
+    )
+    assert rc_ok == 0
+    assert err_ok.getvalue() == ""
+    assert "beach.jpg" in out_ok.getvalue()

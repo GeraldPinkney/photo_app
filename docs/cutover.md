@@ -5,7 +5,7 @@
 ## 1. Shadow-Mode Validation (Safe Dry Run)
 Before touching the live Raspberry Pi directory (`~/.local/share/kitchen-display/photos/`):
 
-1. Stage a full build locally into an isolated staging directory:
+1. Stage a full build locally into an isolated staging directory (include `--allow-unclassified-filters` until `--onnx-model` and `--embeddings` are configured, or omit `--labels`/`--exclusions`):
    ```bash
    photo-app publish \
      --nextcloud \
@@ -13,7 +13,8 @@ Before touching the live Raspberry Pi directory (`~/.local/share/kitchen-display
      --cache-dir /data/cache \
      --output-dir /data/staging-photos \
      --labels family,travel,pets,landscape \
-     --exclusions receipt,document,screenshot
+     --exclusions receipt,document,screenshot \
+     --allow-unclassified-filters
    ```
 2. Run a `--dry-run` against an existing copy of `manifest.json` to inspect added, removed, and reordered slides without mutating any files:
    ```bash
