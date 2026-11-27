@@ -189,7 +189,9 @@ def test_wrapper_autodetects_rootless_docker_socket_and_uses_separate_logs_dir(
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir()
     sock_path = runtime_dir / "docker.sock"
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    af_unix = getattr(socket, "AF_UNIX", None)
+    assert af_unix is not None
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
     try:
         sock.bind(str(sock_path))
         compose_dir = tmp_path / "photo-app"

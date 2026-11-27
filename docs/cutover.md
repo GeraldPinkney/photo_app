@@ -2,7 +2,30 @@
 
 `photo_app` runs in rootless Docker on `dockerpi` (`~/photo-app`) and emits a drop-in `schema: 2` `manifest.json` and 1920×1200 progressive JPEGs consumed directly by `kitchen-display/kiosk/photo.html` on `:8788` with zero changes to the kiosk viewer.
 
-> See [deployment.md](deployment.md) for one-time `dockerpi` setup (GHCR `read:packages` login, `docker unshare chown` on `./data` & `./secrets`, `.env`, SSH key, and Uptime Kuma Push Monitor).
+> See [deployment.md](deployment.md) for one-time `dockerpi` setup (GHCR `read:packages` login, `docker unshare chown` on `./data` & `./secrets`, SSH key, and Uptime Kuma Push Monitor).
+
+---
+
+## 0. Verify the Correct `.env` File Before Running Anything
+Ensure `~/photo-app/.env` exists (`chmod 600 ~/photo-app/.env`, copied from `.env.example` and never committed) and points at the intended **production** Nextcloud account, display Pi target, host paths, and Uptime Kuma push URL:
+
+```bash
+cd ~/photo-app
+ls -la ~/photo-app/.env
+
+# Inspect resolved config (without printing secrets) and confirm every target path/URL is right:
+docker compose --env-file ~/photo-app/.env \
+  -f docker-compose.yml -f deploy/docker-compose.override.yml config
+```
+
+Check that the rendered config shows:
+- `volumes`: `~/photo-app/data` → `/data`, `~/photo-app/secrets/id_ed25519` → `/home/photoapp/.ssh/id_ed25519` (ro), `~/photo-app/secrets/known_hosts` → `/home/photoapp/.ssh/known_hosts` (ro)
+- `--remote-target`: `hermes@192.168.178.56:~/.local/share/kitchen-display/photos`
+- `--verify-url`: `http://192.168.178.56:8788/photos/manifest.json`
+- `--min-slides`: `50`
+- And confirm `~/photo-app/.env` sets real values (no `replace-with-...` placeholders) for `NEXTCLOUD_PHOTO_URL`, `NEXTCLOUD_PHOTO_USER`, `NEXTCLOUD_PHOTO_APP_PASSWORD`, `PHOTO_APP_LOG_FILE=./logs/last-run.log`, and `PHOTO_APP_HEARTBEAT_URL`.
+
+*(If you keep a non-default env file path, export `PHOTO_APP_ENV_FILE=/path/to/.env` and pass `--env-file "$PHOTO_APP_ENV_FILE"` consistently across both manual `docker compose` commands and `deploy/run-photo-app.sh`.)*
 
 ---
 
@@ -12,7 +35,8 @@ Before touching the live Raspberry Pi directory (`~/.local/share/kitchen-display
 1. **Dry run against the live Nextcloud library (no files mutated):**
    ```bash
    cd ~/photo-app
-   docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+   docker compose --env-file ~/photo-app/.env \
+     -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
      publish \
      --nextcloud \
      --catalog-db /data/catalog.db \
@@ -28,7 +52,8 @@ Before touching the live Raspberry Pi directory (`~/.local/share/kitchen-display
 
 2. **Stage a full local build (no `--remote-target`) and compare with the live Pi deck:**
    ```bash
-   docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+   docker compose --env-file ~/photo-app/.env \
+     -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
      publish \
      --nextcloud \
      --catalog-db /data/catalog.db \
@@ -58,7 +83,8 @@ Run the first live push manually and watch it complete before enabling the night
 
 ```bash
 cd ~/photo-app
-docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app
+docker compose --env-file ~/photo-app/.env \
+  -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app
 ```
 
 This runs inside the container (using its bundled `rsync` and `openssh-client` with `/home/photoapp/.ssh/id_ed25519` and `/home/photoapp/.ssh/known_hosts`) and executes in crash-safe order:
