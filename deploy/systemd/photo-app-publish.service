@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Nextcloud photo curation and publish to kitchen-display
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/photo-app
+EnvironmentFile=-%h/photo-app/.env
+ExecStart=%h/photo-app/deploy/run-photo-app.sh
+StandardOutput=journal
+StandardError=journal

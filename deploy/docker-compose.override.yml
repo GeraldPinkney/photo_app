@@ -1,0 +1,42 @@
+# Production override for the home Docker server ("dockerpi": aarch64, rootless Docker)
+# installed under $HOME/photo-app (zero sudo required) and pushing curated slides to the
+# wall-mounted kitchen-display Raspberry Pi 5.
+#
+# Usage (from ~/photo-app):
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml config
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app
+#
+# Never commit secrets or tokens here; supply credentials via a host-only .env (chmod 600)
+# and authenticate once to private GHCR via `docker login ghcr.io` (read:packages PAT).
+
+services:
+  photo-app:
+    env_file:
+      - path: ${PHOTO_APP_ENV_FILE:-.env}
+        required: false
+    volumes:
+      # Rootless Docker requires host paths readable/writable by the daemon's user (e.g. ~/photo-app/data
+      # on local NVMe/SSD — NEVER /opt/data and NEVER NFS/SMB because SQLite WAL needs POSIX locks).
+      # Keep host wrapper logs in a separate ~/photo-app/logs directory outside ./data.
+      - ${PHOTO_APP_DATA_DIR:-./data}:/data
+      # Read-only SSH key & pinned known_hosts for pushing slides from inside the container
+      # (the container image carries rsync + openssh-client; host userland needs neither).
+      - ${PHOTO_APP_SSH_KEY:-./secrets/id_ed25519}:/home/photoapp/.ssh/id_ed25519:ro
+      - ${PHOTO_APP_KNOWN_HOSTS:-./secrets/known_hosts}:/home/photoapp/.ssh/known_hosts:ro
+    command:
+      - publish
+      - --nextcloud
+      - --catalog-db
+      - /data/catalog.db
+      - --cache-dir
+      - /data/cache
+      - --output-dir
+      - /data/staging
+      - --remote-target
+      - ${PI_REMOTE_TARGET:-hermes@192.168.178.56:~/.local/share/kitchen-display/photos}
+      - --ssh-identity
+      - /home/photoapp/.ssh/id_ed25519
+      - --verify-url
+      - ${PI_VERIFY_URL:-http://192.168.178.56:8788/photos/manifest.json}
+      - --min-slides
+      - ${PHOTO_APP_MIN_SLIDES:-50}
