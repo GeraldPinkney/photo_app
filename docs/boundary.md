@@ -96,7 +96,7 @@ Additive vs breaking:
 > **Known gap (verify before relying on step 2.3):** the contract workflow fetches
 > `https://raw.githubusercontent.com/GeraldPinkney/kitchen-display/main/…`, i.e. it follows the consumer's
 > `main`, it does **not** pin a commit SHA. A kiosk change can therefore break the producer's contract job
-> with no warning and no pin to bump. Tracked as a follow-up issue in `photo_app`.
+> with no warning and no pin to bump. Tracked as photo_app #47.
 
 ## 5. Cutover record (2026-11-27)
 
