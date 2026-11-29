@@ -10,6 +10,8 @@ import pytest
 
 from photo_app.catalog import CatalogEntry
 from photo_app.curator import (
+    DEFAULT_PAIR_MAX_GAP_SECONDS,
+    DEFAULT_PAIR_MIN_SIMILARITY,
     CurationConfig,
     CuratorCandidate,
     Selection,
@@ -35,6 +37,7 @@ def _cand(
     user_override: str | None = None,
     last_shown_at: datetime | None = None,
     show_count: int = 0,
+    embedding: tuple[float, ...] | None = None,
 ) -> CuratorCandidate:
     return CuratorCandidate(
         rel_path=rel_path,
@@ -50,6 +53,7 @@ def _cand(
         user_override=user_override,  # type: ignore[arg-type]
         last_shown_at=last_shown_at,
         show_count=show_count,
+        embedding=embedding,
     )
 
 
@@ -303,6 +307,226 @@ def test_curator_candidate_from_catalog_entry() -> None:
         error="decode failed",
     )
     assert CuratorCandidate.from_catalog_entry(errored) is None
+
+
+def test_pairing_uses_capture_moment_not_folder_membership_for_yyyy_mm_folders() -> None:
+    """Regression for #33: same-folder YYYY/MM portraits 3 days apart must NOT pair."""
+    assert DEFAULT_PAIR_MAX_GAP_SECONDS == 7200.0
+    assert DEFAULT_PAIR_MIN_SIMILARITY == 0.75
+
+    today = date(2026, 9, 20)
+    t0 = datetime(2026, 9, 12, 18, 0, 0)
+    candidates = [
+        # +0 min & +40 min in 2026/09 -> pair
+        _cand(
+            "2026/09/dinner_1.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0,
+            dhash=0x0000000000000001,
+        ),
+        _cand(
+            "2026/09/dinner_2.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0 + timedelta(minutes=40),
+            dhash=0xFFFFFFFFFFFFFFFF,
+        ),
+        # +3 days in the same 2026/09 folder -> must NOT pair with another distant shot
+        _cand(
+            "2026/09/battery_spec.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0 + timedelta(days=3),
+            dhash=0x0F0F0F0F0F0F0F0F,
+        ),
+        _cand(
+            "2026/09/later_week.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0 + timedelta(days=6),
+            dhash=0xF0F0F0F0F0F0F0F0,
+        ),
+    ]
+
+    selection = select_slides(candidates, today=today)
+    pairs = [s for s in selection.slides if s.kind == "pair"]
+    backdrops = [s for s in selection.slides if s.kind == "backdrop"]
+
+    assert len(pairs) == 1
+    assert pairs[0].names == ("2026/09/dinner_1.jpg", "2026/09/dinner_2.jpg")
+    assert {s.names[0] for s in backdrops} == {
+        "2026/09/battery_spec.jpg",
+        "2026/09/later_week.jpg",
+    }
+
+    # Deterministic across repeated invocations
+    assert select_slides(candidates, today=today) == selection
+
+
+def test_pairing_boundary_cross_folder_midnight_and_undated_paths() -> None:
+    today = date(2026, 9, 20)
+    # 1. Cross-folder same-day portraits 45 min apart -> pair
+    # 2. Same-folder portraits 2h01m apart -> NOT paired
+    # 3. Same-folder portraits 1h apart across midnight (23:30 + 00:30) -> pair
+    # 4. Two undated portraits in the same folder -> NOT paired (safe fallback to backdrop)
+    candidates = [
+        _cand(
+            "2026/TripA/p1.jpg",
+            width=1200,
+            height=1600,
+            captured_at=datetime(2026, 9, 10, 10, 0, 0),
+            dhash=0x0001000100010001,
+        ),
+        _cand(
+            "2026/TripB/p2.jpg",
+            width=1200,
+            height=1600,
+            captured_at=datetime(2026, 9, 10, 10, 45, 0),
+            dhash=0x1000100010001000,
+        ),
+        _cand(
+            "2026/Gap/early.jpg",
+            width=1200,
+            height=1600,
+            captured_at=datetime(2026, 9, 11, 10, 0, 0),
+            dhash=0x00FF00FF00FF00FF,
+        ),
+        _cand(
+            "2026/Gap/late.jpg",
+            width=1200,
+            height=1600,
+            captured_at=datetime(2026, 9, 11, 12, 1, 0),
+            dhash=0xFF00FF00FF00FF00,
+        ),
+        _cand(
+            "2026/Midnight/before.jpg",
+            width=1200,
+            height=1600,
+            captured_at=datetime(2026, 9, 12, 23, 30, 0),
+            dhash=0x0F000F000F000F00,
+        ),
+        _cand(
+            "2026/Midnight/after.jpg",
+            width=1200,
+            height=1600,
+            captured_at=datetime(2026, 9, 13, 0, 30, 0),
+            dhash=0xF00FF00FF00FF00F,
+        ),
+        _cand(
+            "2026/Undated/u1.jpg",
+            width=1200,
+            height=1600,
+            captured_at=None,
+            dhash=0x1111222233334444,
+        ),
+        _cand(
+            "2026/Undated/u2.jpg",
+            width=1200,
+            height=1600,
+            captured_at=None,
+            dhash=0x5555666677778888,
+        ),
+    ]
+
+    selection = select_slides(candidates, today=today)
+    pair_sets = {s.names for s in selection.slides if s.kind == "pair"}
+    backdrop_names = {s.names[0] for s in selection.slides if s.kind == "backdrop"}
+
+    assert pair_sets == {
+        ("2026/TripA/p1.jpg", "2026/TripB/p2.jpg"),
+        ("2026/Midnight/after.jpg", "2026/Midnight/before.jpg"),
+    }
+    assert backdrop_names == {
+        "2026/Gap/early.jpg",
+        "2026/Gap/late.jpg",
+        "2026/Undated/u1.jpg",
+        "2026/Undated/u2.jpg",
+    }
+
+
+def test_pairing_embedding_similarity_gate_rejects_unrelated_and_keeps_cohesive() -> None:
+    today = date(2026, 9, 20)
+    t0 = datetime(2026, 9, 12, 19, 0, 0)
+
+    # 1. Time-adjacent (+15 min) unrelated shots with cosine 0.0 (< 0.75) -> NOT paired
+    unrelated = [
+        _cand(
+            "2026/09/dinner.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0,
+            dhash=0x0000000000000001,
+            embedding=(1.0, 0.0, 0.0),
+        ),
+        _cand(
+            "2026/09/document.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0 + timedelta(minutes=15),
+            dhash=0xFFFFFFFFFFFFFFFF,
+            embedding=(0.0, 1.0, 0.0),
+        ),
+    ]
+    sel_unrelated = select_slides(unrelated, today=today)
+    assert all(s.kind == "backdrop" for s in sel_unrelated.slides)
+    assert len(sel_unrelated.slides) == 2
+
+    # 2. Time-adjacent (+15 min) cohesive shots with cosine ~0.96 (>= 0.75) -> paired
+    cohesive = [
+        _cand(
+            "2026/09/dinner_a.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0,
+            dhash=0x0000000000000001,
+            embedding=(0.9, 0.4359, 0.0),
+        ),
+        _cand(
+            "2026/09/dinner_b.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0 + timedelta(minutes=15),
+            dhash=0xFFFFFFFFFFFFFFFF,
+            embedding=(0.98, 0.199, 0.0),
+        ),
+    ]
+    sel_cohesive = select_slides(cohesive, today=today)
+    assert len(sel_cohesive.slides) == 1
+    assert sel_cohesive.slides[0].kind == "pair"
+    assert sel_cohesive.slides[0].names == ("2026/09/dinner_a.jpg", "2026/09/dinner_b.jpg")
+
+    # 3. Missing embedding on one side degrades gracefully (gate skipped -> paired by time)
+    partial = [
+        _cand(
+            "2026/09/p1.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0,
+            dhash=0x0000000000000001,
+            embedding=(1.0, 0.0, 0.0),
+        ),
+        _cand(
+            "2026/09/p2.jpg",
+            width=1200,
+            height=1600,
+            captured_at=t0 + timedelta(minutes=15),
+            dhash=0xFFFFFFFFFFFFFFFF,
+            embedding=None,
+        ),
+    ]
+    sel_partial = select_slides(partial, today=today)
+    assert len(sel_partial.slides) == 1
+    assert sel_partial.slides[0].kind == "pair"
+
+
+def test_curation_config_validates_pairing_thresholds() -> None:
+    with pytest.raises(ValueError, match="pair_max_gap_seconds"):
+        CurationConfig(pair_max_gap_seconds=-1.0)
+    with pytest.raises(ValueError, match="pair_min_similarity"):
+        CurationConfig(pair_min_similarity=1.5)
+    with pytest.raises(ValueError, match="pair_min_similarity"):
+        CurationConfig(pair_min_similarity=-1.5)
 
 
 def test_curator_and_renderer_have_no_cli_or_ml_imports() -> None:

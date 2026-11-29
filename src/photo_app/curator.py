@@ -20,7 +20,8 @@ from photo_app.models import AdmissionConfig, DeduplicationConfig, UserOverride
 SlideKind = Literal["single", "pair", "backdrop"]
 
 DEFAULT_PAIR_ASPECT_TOLERANCE = 0.15
-DEFAULT_PAIR_MAX_DAY_GAP = 3
+DEFAULT_PAIR_MAX_GAP_SECONDS = 7200.0
+DEFAULT_PAIR_MIN_SIMILARITY = 0.75
 DEFAULT_DAY_CEILING = 12
 DEFAULT_MONTH_SHARE_CEILING = 0.25
 DEFAULT_SLIDE_CAP = 300
@@ -38,7 +39,8 @@ class CurationConfig:
     admission: AdmissionConfig = field(default_factory=AdmissionConfig)
     dedup: DeduplicationConfig = field(default_factory=DeduplicationConfig)
     pair_aspect_tolerance: float = DEFAULT_PAIR_ASPECT_TOLERANCE
-    pair_max_day_gap: int = DEFAULT_PAIR_MAX_DAY_GAP
+    pair_max_gap_seconds: float = DEFAULT_PAIR_MAX_GAP_SECONDS
+    pair_min_similarity: float = DEFAULT_PAIR_MIN_SIMILARITY
     day_ceiling: int = DEFAULT_DAY_CEILING
     month_share_ceiling: float = DEFAULT_MONTH_SHARE_CEILING
     slide_cap: int = DEFAULT_SLIDE_CAP
@@ -56,6 +58,10 @@ class CurationConfig:
     recently_shown_penalty: float = 0.7
 
     def __post_init__(self) -> None:
+        if self.pair_max_gap_seconds < 0.0:
+            raise ValueError("pair_max_gap_seconds must be non-negative")
+        if not (-1.0 <= self.pair_min_similarity <= 1.0):
+            raise ValueError("pair_min_similarity must be in [-1.0, 1.0]")
         if self.day_ceiling <= 0:
             raise ValueError("day_ceiling must be positive")
         if not (0.0 < self.month_share_ceiling <= 1.0):
@@ -91,6 +97,7 @@ class CuratorCandidate:
     user_override: UserOverride | None = None
     last_shown_at: datetime | None = None
     show_count: int = 0
+    embedding: tuple[float, ...] | None = None
 
     @property
     def aspect(self) -> float:
@@ -243,24 +250,54 @@ def _is_semantically_excluded(candidate: CuratorCandidate, config: CurationConfi
     return any(label.lower() in lower_excluded for label in candidate.exclusions)
 
 
+def _cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float | None:
+    """Return cosine similarity between equal-length non-zero vectors, or ``None`` if invalid."""
+    if not left or len(left) != len(right):
+        return None
+    dot = 0.0
+    norm_l = 0.0
+    norm_r = 0.0
+    for a, b in zip(left, right, strict=True):
+        dot += a * b
+        norm_l += a * a
+        norm_r += b * b
+    if norm_l <= 0.0 or norm_r <= 0.0:
+        return None
+    sim = dot / math.sqrt(norm_l * norm_r)
+    if not math.isfinite(sim):
+        return None
+    return sim
+
+
 def _can_pair(
     left: CuratorCandidate,
     right: CuratorCandidate,
     *,
     config: CurationConfig,
 ) -> bool:
+    """Return True when two portraits share a capture moment and pass optional similarity gate.
+
+    Undated portraits (``captured_at is None`` on either side) never pair and fall back to
+    single ``backdrop`` slides rather than risking unrelated pairings.
+    """
     if right.aspect >= 1.0:
         return False
     if abs(left.aspect - right.aspect) > config.pair_aspect_tolerance:
         return False
+    if left.captured_at is None or right.captured_at is None:
+        return False
+    gap_seconds = abs((right.captured_at - left.captured_at).total_seconds())
+    if gap_seconds > config.pair_max_gap_seconds:
+        return False
     same_folder = PurePosixPath(left.rel_path).parent == PurePosixPath(right.rel_path).parent
-    if same_folder:
-        return True
-    if left.captured_at is not None and right.captured_at is not None:
-        return abs((right.captured_at.date() - left.captured_at.date()).days) <= (
-            config.pair_max_day_gap
-        )
-    return False
+    same_day = left.captured_at.date() == right.captured_at.date()
+    if not (same_folder or same_day):
+        return False
+    if left.embedding is not None and right.embedding is not None:
+        sim = _cosine_similarity(left.embedding, right.embedding)
+        if sim is None or sim < config.pair_min_similarity:
+            return False
+    return True
 
 
 def _build_slides(
@@ -297,12 +334,18 @@ def _build_slides(
             continue
 
         partner_idx: int | None = None
-        for probe_idx in range(idx + 1, len(ordered)):
-            if probe_idx in used:
-                continue
-            if _can_pair(cand, ordered[probe_idx], config=config):
-                partner_idx = probe_idx
-                break
+        if cand.captured_at is not None:
+            for probe_idx in range(idx + 1, len(ordered)):
+                if probe_idx in used:
+                    continue
+                probe = ordered[probe_idx]
+                if probe.captured_at is not None:
+                    gap = (probe.captured_at - cand.captured_at).total_seconds()
+                    if gap > config.pair_max_gap_seconds:
+                        break
+                if _can_pair(cand, probe, config=config):
+                    partner_idx = probe_idx
+                    break
 
         if partner_idx is None:
             slides.append(
