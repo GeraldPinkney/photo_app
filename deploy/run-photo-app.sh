@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Silent-on-success wrapper for scheduled photo-app Docker publish runs on dockerpi.
 #
-# - Writes host-side run output to PHOTO_APP_LOG_FILE (default: ~/photo-app/logs/last-run.log),
-#   kept OUTSIDE ~/photo-app/data so rootless Docker UID remapping on ./data never blocks writes.
+# - Writes per-run timestamped logs (publish-YYYY-MM-DDTHHMMSSZ.log), updates a relative
+#   last-run.log symlink, appends a structured JSONL summary to runs.jsonl, and prunes
+#   old publish-*.log files beyond PHOTO_APP_LOG_KEEP_COUNT (default: 30).
+# - Keeps host-owned logs under PHOTO_APP_LOG_DIR (default: ~/photo-app/logs), OUTSIDE
+#   ~/photo-app/data so rootless Docker UID remapping on ./data never blocks writes or review.
 # - Auto-detects the rootless Docker socket ($XDG_RUNTIME_DIR/docker.sock) when DOCKER_HOST is
 #   unset, so non-interactive systemd --user and cron runs reach rootless Docker reliably.
 # - On success (exit 0): prints nothing to stdout/stderr and pings PHOTO_APP_HEARTBEAT_URL
@@ -11,8 +14,8 @@
 #   summary plus the log tail to stderr, pings PHOTO_APP_HEARTBEAT_URL with status=down (and
 #   optional PHOTO_APP_ALERT_WEBHOOK_URL), and exits with the original non-zero status code.
 #
-# Host requirements: bash, standard coreutils, docker compose, and optional curl.
-# Does NOT require host rsync or /usr/bin/time (rsync + ssh live inside the container).
+# Host requirements: bash, standard coreutils, awk, docker compose, and optional curl.
+# Does NOT require host rsync, jq, python3, or /usr/bin/time.
 
 set -uo pipefail
 
@@ -67,14 +70,56 @@ _read_env_value() {
   return 1
 }
 
-LOG_FILE="${PHOTO_APP_LOG_FILE:-$(_read_env_value PHOTO_APP_LOG_FILE "$ENV_FILE" || printf '%s/logs/last-run.log' "$COMPOSE_DIR")}"
-if [[ "$LOG_FILE" != /* ]]; then
-  LOG_FILE="${COMPOSE_DIR}/${LOG_FILE#./}"
+_resolve_path() {
+  local p="$1"
+  if [[ "$p" == /* ]]; then
+    printf '%s' "$p"
+  else
+    printf '%s/%s' "$COMPOSE_DIR" "${p#./}"
+  fi
+}
+
+if [[ -n "${PHOTO_APP_LOG_DIR:-}" ]]; then
+  LOG_DIR="$(_resolve_path "$PHOTO_APP_LOG_DIR")"
+  LAST_LOG_LINK="${LOG_DIR}/last-run.log"
+elif [[ -n "${PHOTO_APP_LOG_FILE:-}" ]]; then
+  LAST_LOG_LINK="$(_resolve_path "$PHOTO_APP_LOG_FILE")"
+  LOG_DIR="$(dirname "$LAST_LOG_LINK")"
+else
+  _env_log_dir="$(_read_env_value PHOTO_APP_LOG_DIR "$ENV_FILE" || true)"
+  _env_log_file="$(_read_env_value PHOTO_APP_LOG_FILE "$ENV_FILE" || true)"
+  if [[ -n "$_env_log_dir" ]]; then
+    LOG_DIR="$(_resolve_path "$_env_log_dir")"
+    LAST_LOG_LINK="${LOG_DIR}/last-run.log"
+  elif [[ -n "$_env_log_file" ]]; then
+    LAST_LOG_LINK="$(_resolve_path "$_env_log_file")"
+    LOG_DIR="$(dirname "$LAST_LOG_LINK")"
+  else
+    LOG_DIR="${COMPOSE_DIR}/logs"
+    LAST_LOG_LINK="${LOG_DIR}/last-run.log"
+  fi
 fi
+
+LOG_KEEP_COUNT="${PHOTO_APP_LOG_KEEP_COUNT:-$(_read_env_value PHOTO_APP_LOG_KEEP_COUNT "$ENV_FILE" || printf '30')}"
+if [[ ! "$LOG_KEEP_COUNT" =~ ^[0-9]+$ ]]; then
+  LOG_KEEP_COUNT=30
+fi
+
 HEARTBEAT_URL="${PHOTO_APP_HEARTBEAT_URL:-$(_read_env_value PHOTO_APP_HEARTBEAT_URL "$ENV_FILE" || true)}"
 ALERT_WEBHOOK_URL="${PHOTO_APP_ALERT_WEBHOOK_URL:-$(_read_env_value PHOTO_APP_ALERT_WEBHOOK_URL "$ENV_FILE" || true)}"
 
-mkdir -p "$(dirname "$LOG_FILE")"
+mkdir -p "$LOG_DIR" "$(dirname "$LAST_LOG_LINK")"
+
+run_ts_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+run_ts_file="$(date -u +%Y-%m-%dT%H%M%SZ)"
+RUN_LOG="${LOG_DIR}/publish-${run_ts_file}.log"
+_seq=1
+while [[ -e "$RUN_LOG" ]]; do
+  RUN_LOG="$(printf '%s/publish-%s_%02d.log' "$LOG_DIR" "$run_ts_file" "$_seq")"
+  _seq=$((_seq + 1))
+done
+RUN_LOG_BASE="$(basename "$RUN_LOG")"
+RUNS_INDEX="${LOG_DIR}/runs.jsonl"
 
 compose_args=(compose -f "$COMPOSE_FILE")
 if [[ -f "$OVERRIDE_FILE" ]]; then
@@ -107,9 +152,113 @@ _send_webhook_alert() {
     "$ALERT_WEBHOOK_URL" >/dev/null 2>&1 || true
 }
 
+_update_last_log_link() {
+  chmod 0644 "$RUN_LOG" 2>/dev/null || true
+  if [[ "$(dirname "$LAST_LOG_LINK")" == "$LOG_DIR" ]]; then
+    ln -sfn "$RUN_LOG_BASE" "$LAST_LOG_LINK"
+  else
+    ln -sfn "$RUN_LOG" "$LAST_LOG_LINK"
+  fi
+}
+
+_append_run_index() {
+  local rc_val="$1"
+  local dur_ms="$2"
+  local err_msg="$3"
+  local json_line max_lines tmp_index
+
+  json_line="$(
+    awk \
+      -v ts="$run_ts_iso" \
+      -v rc="$rc_val" \
+      -v dur="$dur_ms" \
+      -v logfile="$RUN_LOG_BASE" \
+      -v errmsg="$err_msg" '
+      function jstr(s) {
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "", s)
+        gsub(/\n/, " ", s)
+        return "\"" s "\""
+      }
+      function extract_int(line, pat,    s) {
+        if (match(line, pat)) {
+          s = substr(line, RSTART, RLENGTH)
+          sub(/^[^0-9]*/, "", s)
+          sub(/[^0-9].*$/, "", s)
+          if (s != "") return s
+        }
+        return "null"
+      }
+      /^(Published |DRY-RUN: )[0-9]+ slide\(s\)/ {
+        summary_line = $0
+      }
+      END {
+        slides = "null"
+        rendered = "null"
+        reused = "null"
+        pruned = "null"
+        skipped = "null"
+        sem = "null"
+        if (summary_line != "") {
+          slides = extract_int(summary_line, "(Published |DRY-RUN: )[0-9]+")
+          rendered = extract_int(summary_line, "render(ed)?=[0-9]+")
+          reused = extract_int(summary_line, "reuse(d)?=[0-9]+")
+          pruned = extract_int(summary_line, "prune(d)?=[0-9]+")
+          skipped = extract_int(summary_line, "skipped_collections=[0-9]+")
+          if (skipped == "null") skipped = "0"
+          if (match(summary_line, /semantic_filters=(on|off)/)) {
+            s = substr(summary_line, RSTART, RLENGTH)
+            sub(/^semantic_filters=/, "", s)
+            sem = jstr(s)
+          }
+        }
+        err_json = (errmsg == "" ? "null" : jstr(errmsg))
+        printf "{\"timestamp\":%s,\"exit_code\":%d,\"duration_ms\":%d,\"log_file\":%s,\"slides\":%s,\"rendered\":%s,\"reused\":%s,\"pruned\":%s,\"skipped_collections\":%s,\"semantic_filters\":%s,\"error\":%s}\n",
+          jstr(ts), rc + 0, dur + 0, jstr(logfile), slides, rendered, reused, pruned, skipped, sem, err_json
+      }
+    ' "$RUN_LOG"
+  )"
+
+  printf '%s\n' "$json_line" >>"$RUNS_INDEX"
+  chmod 0644 "$RUNS_INDEX" 2>/dev/null || true
+
+  max_lines=365
+  if (( LOG_KEEP_COUNT > max_lines )); then
+    max_lines="$LOG_KEEP_COUNT"
+  fi
+  tmp_index="${RUNS_INDEX}.tmp.$$"
+  if tail -n "$max_lines" "$RUNS_INDEX" >"$tmp_index" 2>/dev/null; then
+    mv -f "$tmp_index" "$RUNS_INDEX"
+    chmod 0644 "$RUNS_INDEX" 2>/dev/null || true
+  else
+    rm -f "$tmp_index"
+  fi
+}
+
+_prune_old_logs() {
+  local count=0
+  local candidate
+  (( LOG_KEEP_COUNT > 0 )) || return 0
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    count=$((count + 1))
+    if (( count > LOG_KEEP_COUNT )); then
+      rm -f "${LOG_DIR}/${candidate}"
+    fi
+  done < <(
+    find "$LOG_DIR" -maxdepth 1 -type f -name 'publish-*.log' -printf '%f\n' 2>/dev/null \
+      | LC_ALL=C sort -r
+  )
+}
+
 SECONDS=0
-if "$DOCKER_BIN" "${compose_args[@]}" run --rm photo-app "$@" >"$LOG_FILE" 2>&1; then
+if "$DOCKER_BIN" "${compose_args[@]}" run --rm photo-app "$@" >"$RUN_LOG" 2>&1; then
   elapsed_ms=$((SECONDS * 1000))
+  _update_last_log_link
+  _append_run_index 0 "$elapsed_ms" ""
+  _prune_old_logs
   _ping_heartbeat "up" "OK" "$elapsed_ms"
   exit 0
 else
@@ -117,24 +266,29 @@ else
 fi
 elapsed_ms=$((SECONDS * 1000))
 
+_update_last_log_link
+
 ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-last_err="$(awk 'NF { line = $0 } END { gsub(/\r/, "", line); printf "%s", line }' "$LOG_FILE")"
+last_err="$(awk 'NF { line = $0 } END { gsub(/\r/, "", line); printf "%s", line }' "$RUN_LOG")"
 if [[ -z "$last_err" ]]; then
-  last_err="(no output captured in ${LOG_FILE})"
+  last_err="(no output captured in ${RUN_LOG})"
 fi
 
+_append_run_index "$rc" "$elapsed_ms" "$last_err"
+_prune_old_logs
+
 summary="${ts} [ERROR] photo-app publish failed (exit=${rc}): ${last_err}"
-log_tail="$(tail -n "$LOG_TAIL_LINES" "$LOG_FILE" 2>/dev/null || true)"
+log_tail="$(tail -n "$LOG_TAIL_LINES" "$RUN_LOG" 2>/dev/null || true)"
 
 _ping_heartbeat "down" "photo-app publish failed (exit=${rc}): ${last_err}" "$elapsed_ms"
 _send_webhook_alert "${summary}
 
---- tail -n ${LOG_TAIL_LINES} ${LOG_FILE} ---
+--- tail -n ${LOG_TAIL_LINES} ${RUN_LOG} ---
 ${log_tail}"
 
 printf '%s\n' "$summary" >&2
 if [[ -n "$log_tail" ]]; then
-  printf '%s\n' "--- tail -n ${LOG_TAIL_LINES} ${LOG_FILE} ---" >&2
+  printf '%s\n' "--- tail -n ${LOG_TAIL_LINES} ${RUN_LOG} ---" >&2
   printf '%s\n' "$log_tail" >&2
 fi
 

@@ -110,11 +110,15 @@ Always keep the first real publish manual and supervised before enabling the sch
 The wall-mounted display Pi 5 runs its nightly reboot at **`02:30` (`02:28–02:38` window, `kitchen-display #28`)**. Schedule `photo_app` at **`03:15 Europe/London` daily** with a `15m` randomized delay.
 
 ### Wrapper Behavior (`deploy/run-photo-app.sh`)
-- **Log location:** `~/photo-app/logs/last-run.log` (host-owned, outside `./data`; overridable via `PHOTO_APP_LOG_FILE`).
+- **Reviewable log directory:** `~/photo-app/logs/` (host-owned, outside `./data`; configurable via `PHOTO_APP_LOG_DIR` to any host-owned/mounted directory so logs can be reviewed directly without `sudo` or `docker unshare`):
+  - `publish-YYYY-MM-DDTHHMMSSZ.log` — full stdout/stderr of each run (`0644`).
+  - `last-run.log` — relative symlink always pointing to the latest `publish-*.log`.
+  - `runs.jsonl` — one structured JSON record per run (`timestamp`, `exit_code`, `duration_ms`, `log_file`, `slides`, `rendered`, `reused`, `pruned`, `skipped_collections`, `semantic_filters`, `error`), self-trimmed to the newest 365 runs.
+- **Automatic retention:** keeps the newest `PHOTO_APP_LOG_KEEP_COUNT` per-run `publish-*.log` files (default **`30`**, set `0` to disable pruning) and deletes older ones after every run without touching `last-run.log`, `runs.jsonl`, or unrelated files.
 - **Rootless Docker auto-detection:** defaults `XDG_RUNTIME_DIR="/run/user/$(id -u)"`, sets `DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/docker.sock"` when unset and that socket exists, and adds `~/bin` and `~/.local/bin` to `PATH`.
 - **On success (`exit 0`):** completely silent on stdout/stderr; pings `PHOTO_APP_HEARTBEAT_URL` with `?status=up&msg=OK&ping=<ms>`.
 - **On failure (any non-zero exit, including `#29` empty/shrunken deck refusals, `#30` >20% collection-error aborts, or `#32` invalid filter flags):**
-  - Emits a UTC-timestamped `[ERROR]` summary line plus the last 20 lines of `~/photo-app/logs/last-run.log` to `stderr`.
+  - Emits a UTC-timestamped `[ERROR]` summary line plus the last 20 lines of the run log to `stderr`.
   - Pings `PHOTO_APP_HEARTBEAT_URL` with `status=down&msg=...&ping=<ms>` (Uptime Kuma alerts immediately).
   - Optionally sends a plain-text `POST` to `PHOTO_APP_ALERT_WEBHOOK_URL` if configured.
   - Exits with the original non-zero status code so `systemd` / `cron` records the failure.
@@ -135,10 +139,17 @@ systemctl --user enable --now photo-app-publish.timer
 systemctl --user list-timers photo-app-publish.timer
 ```
 
-Check timer logs and last-run output at any time:
+Review recent runs, structured summaries, and full logs directly (no `sudo` or `docker unshare` needed):
 ```bash
-journalctl --user -u photo-app-publish.service -n 50 --no-pager
+# Quick summary of the last 10 nightly runs:
+tail -n 10 ~/photo-app/logs/runs.jsonl
+
+# List retained per-run logs and inspect the latest full run:
+ls -lt ~/photo-app/logs
 cat ~/photo-app/logs/last-run.log
+
+# Systemd unit journal (shows errors on failed runs):
+journalctl --user -u photo-app-publish.service -n 50 --no-pager
 ```
 
 The installed timer (`deploy/systemd/photo-app-publish.timer`) fires on:

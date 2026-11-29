@@ -19,6 +19,7 @@ pytest-report.xml
 .env.*
 !.env.example
 data/
+logs/
 models/
 *.jpg
 *.jpeg
