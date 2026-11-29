@@ -556,6 +556,29 @@ def _slide_location(
     return " \u00b7 ".join(seen)
 
 
+def _slide_secondary_date(
+    names: Sequence[str],
+    entries: Mapping[str, CatalogEntry],
+    primary: datetime | None,
+) -> datetime | None:
+    if primary is None or len(names) < 2:
+        return None
+    dates = [
+        entry.captured_at
+        for rel_path in names
+        if (entry := entries.get(rel_path)) is not None and entry.captured_at is not None
+    ]
+    if len(dates) < 2:
+        return None
+    latest = max(dates)
+    if latest.year != primary.year:
+        return latest
+    earliest = min(dates)
+    if earliest.year != primary.year:
+        return earliest
+    return None
+
+
 def publish_local(
     *,
     output_dir: Path,
@@ -610,6 +633,8 @@ def publish_local(
         caption_date_iso = (
             slide.captured_at.date().isoformat() if slide.captured_at is not None else None
         )
+        secondary_dt = _slide_secondary_date(slide.names, entries, slide.captured_at)
+        secondary_date_iso = secondary_dt.date().isoformat() if secondary_dt is not None else None
         slide_loc = _slide_location(slide.names, entries)
         dest_name = slide_name(slide.kind, cache_names)
         dest_path = output_dir / dest_name
@@ -619,6 +644,7 @@ def publish_local(
             etags,
             caption_date_iso,
             caption_location=slide_loc,
+            caption_date_secondary_iso=secondary_date_iso,
             format_version=display_config.format_version,
         )
 
@@ -640,6 +666,7 @@ def publish_local(
                         slide.captured_at,
                         slide.names[0],
                         location=slide_loc,
+                        captured_at_secondary=secondary_dt,
                         config=display_config,
                     )
                     try:
@@ -1063,6 +1090,7 @@ def sync_and_publish(
             selection,
             seed=effective_today,
             buckets_count=effective_curation.day_order_buckets,
+            location_run_max_len=effective_curation.location_run_max_len,
         )
 
         semantic_filters: Literal["on", "off"] = "on" if classifier is not None else "off"
