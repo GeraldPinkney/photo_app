@@ -63,7 +63,7 @@ jobs:
             ssh -V
             rsync --version | head -n 1
             test -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-            python -c "import onnxruntime, pillow_heif, PIL; print(\"runtime imports ok\")"
+            python -c "import onnxruntime, pillow_heif, PIL, reverse_geocode; print(\"runtime imports ok\")"
           '
 
           # 4. Synthetic photo-app publish --dry-run and local publish on a mounted volume

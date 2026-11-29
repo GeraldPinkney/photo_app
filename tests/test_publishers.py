@@ -830,6 +830,257 @@ def test_sync_and_publish_records_semantic_filters_state_in_manifest(tmp_path: P
     validate_schema2_manifest(legacy_payload)
 
 
+def test_sync_and_publish_resolves_remote_gps_location_and_invalidates_render_cache(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from photo_app.analyzers.location import (
+        LocationResolver,
+        NullLocationResolver,
+        OfflineCityLocationResolver,
+    )
+    from photo_app.sources import SourceListing, SourcePhoto
+
+    assert NullLocationResolver().resolve(50.21, -5.48) is None
+
+    # Build a synthetic JPEG in memory with EXIF DateTimeOriginal + St Ives GPS coordinates
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[36867] = "2026:05:15 14:30:00"
+    gps_ifd = exif.get_ifd(0x8825)
+    gps_ifd[1] = "N"
+    gps_ifd[2] = (50.0, 12.0, 45.0)
+    gps_ifd[3] = "W"
+    gps_ifd[4] = (5.0, 28.0, 48.0)
+
+    buf = io.BytesIO()
+    img = Image.new("RGB", (1920, 1200), (60, 120, 180))
+    try:
+        img.save(buf, format="JPEG", quality=90, exif=exif)
+    finally:
+        img.close()
+    raw_bytes = buf.getvalue()
+
+    class _RemoteBytesSource:
+        """Simulates NextcloudWebDAVSource where local_path is None."""
+
+        def list_photos(self) -> SourceListing:
+            return SourceListing(
+                photos=(
+                    SourcePhoto(
+                        rel_path="2026/05/IMG_0001.jpg",
+                        fingerprint=PhotoFingerprint(
+                            size=len(raw_bytes), mtime=1700000000.0, etag='"gps-etag-1"'
+                        ),
+                        local_path=None,
+                    ),
+                ),
+            )
+
+        def fetch_bytes(self, photo: SourcePhoto) -> bytes:
+            return raw_bytes
+
+    class _FakeResolver:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.calls: list[tuple[float, float]] = []
+
+        def resolve(self, latitude: float, longitude: float) -> str | None:
+            self.calls.append((latitude, longitude))
+            return self.label
+
+    resolver_v1 = _FakeResolver("St Ives, United Kingdom")
+    assert isinstance(resolver_v1, LocationResolver)
+    output_dir = tmp_path / "published"
+    db_path = tmp_path / "state" / "catalog.db"
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+
+    with PhotoCatalog(db_path) as catalog:
+        res1 = sync_and_publish(
+            source=_RemoteBytesSource(),
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="nc.example.test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+            location_resolver=resolver_v1,
+        )
+        assert len(resolver_v1.calls) == 1
+        assert resolver_v1.calls[0][0] == pytest.approx(50.2125, abs=1e-4)
+        assert resolver_v1.calls[0][1] == pytest.approx(-5.48, abs=1e-4)
+        entry = catalog.get("2026/05/IMG_0001.jpg")
+        assert entry is not None
+        assert entry.latitude == pytest.approx(50.2125, abs=1e-4)
+        assert entry.longitude == pytest.approx(-5.48, abs=1e-4)
+        assert entry.location == "St Ives, United Kingdom"
+
+        assert res1.rendered_count == 1
+        assert res1.reused_count == 0
+        assert res1.manifest["items"][0]["location"] == "St Ives, United Kingdom"
+        validate_schema2_manifest(res1.manifest)
+
+        # Updating location invalidates render_key and forces a re-render on publish_local
+        catalog.checkpoint_analysis(
+            PhotoAnalysis(
+                photo=Photo(
+                    path=catalog.cache.path_for("2026/05/IMG_0001.jpg"),
+                    rel_path="2026/05/IMG_0001.jpg",
+                    fingerprint=PhotoFingerprint(
+                        size=len(raw_bytes), mtime=1700000000.0, etag='"gps-etag-1"'
+                    ),
+                ),
+                exif=ExifMetadata(
+                    captured_at=datetime(2026, 5, 15, 14, 30, 0),
+                    width=1920,
+                    height=1200,
+                    latitude=50.2125,
+                    longitude=-5.48,
+                ),
+                quality=QualityReport(width=1920, height=1200, luma=120.0, sharpness=300.0),
+                dhash=0x1234,
+            ),
+            location="Cornwall, United Kingdom",
+        )
+        res2 = sync_and_publish(
+            source=_RemoteBytesSource(),
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="nc.example.test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+            location_resolver=resolver_v1,
+        )
+        assert res2.rendered_count == 1
+        assert res2.reused_count == 0
+        assert res2.manifest["items"][0]["location"] == "Cornwall, United Kingdom"
+
+    # Unit check OfflineCityLocationResolver formatting & caching via stub lookup function
+    lookup_calls = 0
+
+    def _stub_lookup(coords: tuple[float, float]) -> dict[str, str]:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return {"city": "St Ives", "state": "England", "country": "United Kingdom"}
+
+    offline = OfflineCityLocationResolver(lookup_fn=_stub_lookup)
+    assert offline.resolve(50.2125, -5.4801) == "St Ives, United Kingdom"
+    assert offline.resolve(50.2119, -5.4799) == "St Ives, United Kingdom"  # ~1 km cache hit
+    assert lookup_calls == 1
+    assert offline.resolve(float("nan"), 0.0) is None
+    assert offline.resolve(95.0, 0.0) is None
+
+
+def test_publish_local_pair_location_and_missing_geo_dependency_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    from photo_app.analyzers.location import (
+        NullLocationResolver,
+        OfflineCityLocationResolver,
+        default_location_resolver,
+    )
+    from photo_app.catalog import CatalogEntry
+    from photo_app.curator import Selection, Slide
+
+    # Verify graceful fallback when optional reverse_geocode package is not importable
+    real_import = importlib.import_module
+
+    def _missing_geo(name: str, package: str | None = None) -> object:
+        if name == "reverse_geocode":
+            raise ImportError("simulated missing reverse_geocode")
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _missing_geo)
+    assert isinstance(default_location_resolver(), NullLocationResolver)
+    assert OfflineCityLocationResolver().resolve(50.2125, -5.48) is None
+
+    # Verify same-location vs distinct-location diptych pair captions/manifest metadata
+    db_path = tmp_path / "state" / "catalog.db"
+    output_dir = tmp_path / "published"
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    captured = datetime(2026, 5, 15, 14, 30, 0)
+
+    def _make_portrait(path: Path, color: tuple[int, int, int]) -> None:
+        img = Image.new("RGB", (900, 1200), color)
+        try:
+            img.save(path, format="JPEG", quality=90)
+        finally:
+            img.close()
+
+    with PhotoCatalog(db_path) as catalog:
+        entries: dict[str, CatalogEntry] = {}
+        specs = [
+            ("2026/05/p1.jpg", "St Ives, United Kingdom", (70, 110, 150)),
+            ("2026/05/p2.jpg", "St Ives, United Kingdom", (90, 130, 170)),
+            ("2026/05/p3.jpg", "Penzance, United Kingdom", (150, 90, 70)),
+        ]
+        for rel_path, loc, color in specs:
+            src_img = tmp_path / Path(rel_path).name
+            _make_portrait(src_img, color)
+            photo = Photo(
+                path=src_img,
+                rel_path=rel_path,
+                fingerprint=PhotoFingerprint(size=src_img.stat().st_size, mtime=1700000000.0),
+            )
+            cached = catalog.ensure_cached(photo)
+            analysis = PhotoAnalysis(
+                photo=Photo(path=cached, rel_path=rel_path, fingerprint=photo.fingerprint),
+                exif=ExifMetadata(captured_at=captured, width=900, height=1200),
+                quality=QualityReport(width=900, height=1200, luma=120.0, sharpness=300.0),
+                dhash=0x1234,
+            )
+            entries[rel_path] = catalog.checkpoint_analysis(
+                analysis,
+                local_cache_name=cached.name,
+                location=loc,
+            )
+
+        candidates = [
+            cand
+            for entry in entries.values()
+            if (cand := CuratorCandidate.from_catalog_entry(entry)) is not None
+        ]
+        same_pair = Slide(
+            key="pair::2026/05/p1.jpg+2026/05/p2.jpg",
+            kind="pair",
+            names=("2026/05/p1.jpg", "2026/05/p2.jpg"),
+            captured_at=captured,
+            score=1.0,
+            cluster=0,
+        )
+        mixed_pair = Slide(
+            key="pair::2026/05/p1.jpg+2026/05/p3.jpg",
+            kind="pair",
+            names=("2026/05/p1.jpg", "2026/05/p3.jpg"),
+            captured_at=captured,
+            score=0.9,
+            cluster=1,
+        )
+        selection = Selection(
+            slides=(same_pair, mixed_pair),
+            rejected={},
+            days_covered=1,
+            days_total=1,
+        )
+        res = publish_local(
+            output_dir=output_dir,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=(same_pair.key, mixed_pair.key),
+            origin="local-test",
+            display_config=cfg,
+        )
+        assert res.manifest["items"][0]["location"] == "St Ives, United Kingdom"
+        assert res.manifest["items"][1]["location"] == (
+            "St Ives, United Kingdom \u00b7 Penzance, United Kingdom"
+        )
+        validate_schema2_manifest(res.manifest)
+
+
 def test_publishers_modules_have_no_cli_or_ml_imports() -> None:
     pub_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "publishers"
     forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")

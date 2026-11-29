@@ -4,7 +4,7 @@ FROM python:3.12-slim
 
 ARG UID=1000
 ARG GID=1000
-ARG UV_SYNC_EXTRA_ARGS="--extra onnx --extra heic"
+ARG UV_SYNC_EXTRA_ARGS="--extra onnx --extra heic --extra geo"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

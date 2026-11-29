@@ -17,6 +17,12 @@ from photo_app.analyzers.exif import (
     register_heif_opener,
     to_rgb,
 )
+from photo_app.analyzers.location import (
+    LocationResolver,
+    NullLocationResolver,
+    OfflineCityLocationResolver,
+    default_location_resolver,
+)
 from photo_app.analyzers.quality import (
     DEFAULT_ADMISSION_CONFIG,
     admission_reject,
@@ -31,9 +37,13 @@ __all__ = [
     "DEFAULT_ADMISSION_CONFIG",
     "DEFAULT_DEDUPLICATION_CONFIG",
     "BurstCandidate",
+    "LocationResolver",
+    "NullLocationResolver",
+    "OfflineCityLocationResolver",
     "admission_reject",
     "analyze_quality",
     "cluster",
+    "default_location_resolver",
     "dhash",
     "extract_exif",
     "extract_exif_and_image",

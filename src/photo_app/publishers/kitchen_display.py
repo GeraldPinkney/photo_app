@@ -19,6 +19,7 @@ from PIL import Image
 
 from photo_app.analyzers.dedup import dhash
 from photo_app.analyzers.exif import extract_exif_and_image
+from photo_app.analyzers.location import LocationResolver, default_location_resolver
 from photo_app.analyzers.quality import analyze_quality
 from photo_app.catalog import CatalogEntry, PhotoCache, PhotoCatalog, cache_name
 from photo_app.classifiers.base import Classifier
@@ -539,6 +540,22 @@ def _slide_semantic_fields(
     return extras
 
 
+def _slide_location(
+    names: Sequence[str],
+    entries: Mapping[str, CatalogEntry],
+) -> str | None:
+    seen: list[str] = []
+    for rel_path in names:
+        entry = entries.get(rel_path)
+        if entry is not None and entry.location:
+            cleaned = entry.location.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+    if not seen:
+        return None
+    return " \u00b7 ".join(seen)
+
+
 def publish_local(
     *,
     output_dir: Path,
@@ -593,6 +610,7 @@ def publish_local(
         caption_date_iso = (
             slide.captured_at.date().isoformat() if slide.captured_at is not None else None
         )
+        slide_loc = _slide_location(slide.names, entries)
         dest_name = slide_name(slide.kind, cache_names)
         dest_path = output_dir / dest_name
         rkey = render_key(
@@ -600,6 +618,7 @@ def publish_local(
             slide.names,
             etags,
             caption_date_iso,
+            caption_location=slide_loc,
             format_version=display_config.format_version,
         )
 
@@ -620,6 +639,7 @@ def publish_local(
                         opened,
                         slide.captured_at,
                         slide.names[0],
+                        location=slide_loc,
                         config=display_config,
                     )
                     try:
@@ -645,6 +665,8 @@ def publish_local(
             "day_order": len(items),
             "sources": list(slide.names),
         }
+        if slide_loc:
+            item_entry["location"] = slide_loc
         if include_semantic_fields:
             item_entry.update(_slide_semantic_fields(slide.names, entries))
         items.append(item_entry)
@@ -899,6 +921,7 @@ def sync_and_publish(
     output_dir: Path,
     origin: str,
     classifier: Classifier | None = None,
+    location_resolver: LocationResolver | None = None,
     categories: Sequence[str] = (),
     tags: Sequence[str] = (),
     exclusions: Sequence[str] = (),
@@ -916,6 +939,9 @@ def sync_and_publish(
     """Run incremental source sync -> catalog -> curate -> render -> publish end-to-end."""
     effective_curation = curation_config or CurationConfig()
     effective_today = date.today() if today is None else today
+    active_resolver = (
+        location_resolver if location_resolver is not None else default_location_resolver()
+    )
     lock_dir = catalog.db_path.parent
 
     with acquire_sync_lock(lock_dir) as lock:
@@ -974,7 +1000,7 @@ def sync_and_publish(
                 )
                 cached_photo = replace(photo_obj, path=cached_path)
                 exif_meta, image, err = extract_exif_and_image(
-                    src_photo.local_path if src_photo.local_path is not None else cached_path,
+                    src_photo.local_path if src_photo.local_path is not None else raw_bytes,
                     name_hint=src_photo.rel_path,
                 )
                 if image is None:
@@ -992,6 +1018,11 @@ def sync_and_publish(
                 finally:
                     image.close()
 
+                resolved_location = (
+                    active_resolver.resolve(exif_meta.latitude, exif_meta.longitude)
+                    if exif_meta.latitude is not None and exif_meta.longitude is not None
+                    else None
+                )
                 classification = (
                     classifier.classify(
                         cached_photo,
@@ -1012,6 +1043,7 @@ def sync_and_publish(
                 entries_by_rel[src_photo.rel_path] = catalog.checkpoint_analysis(
                     analysis,
                     local_cache_name=cached_path.name,
+                    location=resolved_location,
                 )
             except Exception as exc:
                 sync_errors.append(

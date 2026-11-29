@@ -16,6 +16,9 @@ onnx = [
     "onnxruntime>=1.19",
     "numpy>=1.26",
 ]
+geo = [
+    "reverse-geocode>=1.6",
+]
 
 [project.scripts]
 photo-app = "photo_app.cli:main"

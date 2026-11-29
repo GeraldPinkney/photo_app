@@ -30,7 +30,7 @@ from photo_app.models import (
     UserOverride,
 )
 
-CATALOG_SCHEMA_VERSION = 1
+CATALOG_SCHEMA_VERSION = 2
 DEFAULT_ANALYZER_VERSION = 1
 CACHE_MAX_LONG_SIDE = 1920
 CACHE_JPEG_QUALITY = 90
@@ -272,6 +272,9 @@ class CatalogEntry:
     last_shown_at: datetime | None = None
     show_count: int = 0
     updated_at: datetime | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    location: str | None = None
 
     @property
     def fingerprint(self) -> PhotoFingerprint:
@@ -362,6 +365,10 @@ def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:
     user_override: UserOverride | None = (
         cast(UserOverride, raw_override) if raw_override in _VALID_USER_OVERRIDES else None
     )
+    keys = set(row.keys())
+    raw_lat = row["latitude"] if "latitude" in keys else None
+    raw_lon = row["longitude"] if "longitude" in keys else None
+    raw_loc = row["location"] if "location" in keys else None
     return CatalogEntry(
         rel_path=str(row["rel_path"]),
         local_cache_name=row["local_cache_name"],
@@ -397,6 +404,9 @@ def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:
         last_shown_at=_decode_dt(row["last_shown_at"]),
         show_count=int(row["show_count"]),
         updated_at=_decode_dt(row["updated_at"]),
+        latitude=float(raw_lat) if raw_lat is not None else None,
+        longitude=float(raw_lon) if raw_lon is not None else None,
+        location=str(raw_loc) if raw_loc else None,
     )
 
 
@@ -447,7 +457,17 @@ CREATE INDEX IF NOT EXISTS idx_photos_override ON photos (user_override);
 CREATE INDEX IF NOT EXISTS idx_photos_captured_at ON photos (captured_at);
 """
 
-_MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_V1_SQL),)
+_MIGRATION_V2_SQL = """
+ALTER TABLE photos ADD COLUMN latitude REAL;
+ALTER TABLE photos ADD COLUMN longitude REAL;
+ALTER TABLE photos ADD COLUMN location TEXT;
+CREATE INDEX IF NOT EXISTS idx_photos_location ON photos (location);
+"""
+
+_MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (1, _MIGRATION_V1_SQL),
+    (2, _MIGRATION_V2_SQL),
+)
 
 
 class PhotoCatalog:
@@ -639,6 +659,7 @@ class PhotoCatalog:
         analysis: PhotoAnalysis,
         *,
         local_cache_name: str | None = None,
+        location: str | None = None,
         analyzer_version: int = DEFAULT_ANALYZER_VERSION,
         schema_version: int = CATALOG_SCHEMA_VERSION,
     ) -> CatalogEntry:
@@ -662,6 +683,9 @@ class PhotoCatalog:
             height = analysis.exif.height
 
         captured_at = analysis.exif.captured_at if analysis.exif is not None else None
+        latitude = analysis.exif.latitude if analysis.exif is not None else None
+        longitude = analysis.exif.longitude if analysis.exif is not None else None
+        cleaned_location = location.strip() if location else None
         luma = analysis.quality.luma if analysis.quality is not None else None
         sharpness = analysis.quality.sharpness if analysis.quality is not None else None
         sharpness_weight = (
@@ -723,10 +747,13 @@ class PhotoCatalog:
                     exclusion_scores,
                     excluded,
                     model_version,
+                    latitude,
+                    longitude,
+                    location,
                     updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(rel_path) DO UPDATE SET
                     local_cache_name = excluded.local_cache_name,
@@ -755,6 +782,9 @@ class PhotoCatalog:
                     exclusion_scores = excluded.exclusion_scores,
                     excluded = excluded.excluded,
                     model_version = excluded.model_version,
+                    latitude = excluded.latitude,
+                    longitude = excluded.longitude,
+                    location = excluded.location,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -785,6 +815,9 @@ class PhotoCatalog:
                     exclusion_scores_json,
                     excluded_int,
                     model_version,
+                    latitude,
+                    longitude,
+                    cleaned_location,
                     now_iso,
                 ),
             )
