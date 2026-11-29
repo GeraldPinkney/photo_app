@@ -232,5 +232,73 @@ def test_extract_exif_and_image_accepts_raw_bytes_preserving_gps() -> None:
     assert img is not None
     img.close()
     assert meta.captured_at == datetime(2026, 5, 15, 14, 30, 0)
+    assert meta.date_source == "exif"
     assert meta.latitude == pytest.approx(50.2125, abs=1e-4)
     assert meta.longitude == pytest.approx(-5.48, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected"),
+    [
+        ("2024/2024-06-21 Family/IMG_0001.jpg", datetime(2024, 6, 21, 0, 0, 0)),
+        ("2024/06/21/IMG_0001.jpg", datetime(2024, 6, 21, 0, 0, 0)),
+        ("2024/06/2024-06-21 Family/IMG_0001.jpg", datetime(2024, 6, 21, 0, 0, 0)),
+        ("2024/2024_06_21_Holiday/IMG_0001.jpg", datetime(2024, 6, 21, 0, 0, 0)),
+        ("Photos/2023/12/25/2024-06-21 Family/IMG_0001.jpg", datetime(2024, 6, 21, 0, 0, 0)),
+        ("2024/06/IMG_0001.jpg", datetime(2024, 6, 1, 0, 0, 0)),
+        ("2024/2024-06 Cornwall/IMG_0001.jpg", datetime(2024, 6, 1, 0, 0, 0)),
+        ("2024/Holiday/IMG_0001.jpg", None),
+        ("2024/IMG_0001.jpg", None),
+        ("Holiday/IMG_0001.jpg", None),
+        ("2024/2024-02-31 Broken/IMG_0001.jpg", None),
+        ("2024/13/IMG_0001.jpg", None),
+        ("2024-06-21.jpg", None),
+    ],
+)
+def test_parse_folder_date_patterns(rel_path: str, expected: datetime | None) -> None:
+    from photo_app.analyzers.exif import parse_folder_date
+
+    assert parse_folder_date(rel_path) == expected
+
+
+def test_extract_exif_date_source_precedence_and_folder_fallback(tmp_path: Path) -> None:
+    # 1. EXIF wins over both filename timestamp and dated folder
+    exif = Image.Exif()
+    exif.get_ifd(EXIF_IFD_TAG)[DATETIME_ORIGINAL_TAG] = "2023:08:19 14:22:33"
+    exif_path = _save_jpeg(tmp_path / "2025-07-04 19-30-00.jpg", exif=exif)
+    exif_meta = extract_exif(exif_path, name_hint="2024/2024-06-21 Family/2025-07-04 19-30-00.jpg")
+    assert exif_meta.captured_at == datetime(2023, 8, 19, 14, 22, 33)
+    assert exif_meta.date_source == "exif"
+
+    # 2. Filename timestamp wins over dated folder when EXIF is absent
+    fname_path = _save_jpeg(tmp_path / "IMG_20250615_143022.jpg")
+    fname_meta = extract_exif(
+        fname_path, name_hint="2024/2024-06-21 Family/IMG_20250615_143022.jpg"
+    )
+    assert fname_meta.captured_at == datetime(2025, 6, 15, 14, 30, 22)
+    assert fname_meta.date_source == "filename"
+
+    # 3. Folder date inherited when EXIF and filename have no timestamp (mtime still ignored)
+    folder_path = _save_jpeg(tmp_path / "IMG_0001.jpg")
+    recent_ts = datetime(2026, 11, 29, 12, 0, 0).timestamp()
+    os.utime(folder_path, (recent_ts, recent_ts))
+    folder_meta = extract_exif(folder_path, name_hint="2024/2024-06-21 Family/IMG_0001.jpg")
+    assert folder_meta.captured_at == datetime(2024, 6, 21, 0, 0, 0)
+    assert folder_meta.date_source == "folder"
+
+    # 4. Month-only folder resolves to 1st of month with date_source="folder"
+    month_meta = extract_exif(folder_path, name_hint="2024/06/IMG_0001.jpg")
+    assert month_meta.captured_at == datetime(2024, 6, 1, 0, 0, 0)
+    assert month_meta.date_source == "folder"
+
+    # 5. Year-only folder (2024/Holiday/) stays undated with date_source=None
+    year_only_meta = extract_exif(folder_path, name_hint="2024/Holiday/IMG_0001.jpg")
+    assert year_only_meta.captured_at is None
+    assert year_only_meta.date_source is None
+
+    # 6. Corrupt file preserves folder-inherited date and date_source="folder"
+    corrupt = tmp_path / "corrupt.jpg"
+    corrupt.write_bytes(b"not-a-jpeg")
+    corrupt_meta = extract_exif(corrupt, name_hint="2024/2024-06-21 Family/corrupt.jpg")
+    assert corrupt_meta.captured_at == datetime(2024, 6, 21, 0, 0, 0)
+    assert corrupt_meta.date_source == "folder"
