@@ -216,21 +216,33 @@ def place_name(rel_path: str) -> str | None:
     return segment
 
 
+def _format_caption_date(dt: datetime) -> str:
+    return f"{dt.day} {_MONTH_NAMES[dt.month]} {dt.year}"
+
+
 def caption_lines(
     captured_at: datetime | None,
     rel_path: str,
     *,
     location: str | None = None,
+    captured_at_secondary: datetime | None = None,
 ) -> tuple[str, ...]:
     """Return locale-independent date and optional place caption lines.
 
     When ``location`` (e.g. resolved from EXIF GPS) is supplied it takes precedence over
     folder-derived :func:`place_name`, and even undated photos display their resolved location.
+    When ``captured_at_secondary`` is supplied from a different year (e.g. a cross-year
+    same-location diptych), the date line formats both dates chronologically as
+    ``"D Mon YYYY · D Mon YYYY"``.
     """
     cleaned_loc = location.strip() if location else ""
     if captured_at is None:
         return (cleaned_loc,) if cleaned_loc else ()
-    date_line = f"{captured_at.day} {_MONTH_NAMES[captured_at.month]} {captured_at.year}"
+    if captured_at_secondary is not None and captured_at_secondary.year != captured_at.year:
+        first_dt, second_dt = sorted((captured_at, captured_at_secondary))
+        date_line = f"{_format_caption_date(first_dt)} \u00b7 {_format_caption_date(second_dt)}"
+    else:
+        date_line = _format_caption_date(captured_at)
     place = cleaned_loc or place_name(rel_path)
     if place:
         return (date_line, place)
@@ -311,6 +323,7 @@ def render_slide(
     rel_path: str,
     *,
     location: str | None = None,
+    captured_at_secondary: datetime | None = None,
     config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
 ) -> Image.Image:
     """Render a full RGB slide of ``config.canvas`` dimensions and apply its caption once."""
@@ -331,7 +344,12 @@ def render_slide(
 
     return draw_caption(
         canvas,
-        caption_lines(captured_at, rel_path, location=location),
+        caption_lines(
+            captured_at,
+            rel_path,
+            location=location,
+            captured_at_secondary=captured_at_secondary,
+        ),
         config=config,
     )
 
@@ -362,13 +380,17 @@ def render_key(
     caption_date_iso: str | None,
     *,
     caption_location: str | None = None,
+    caption_date_secondary_iso: str | None = None,
     format_version: int = FORMAT_VERSION,
 ) -> str:
-    """Return a deterministic SHA-256 cache key covering inputs, etags, date, and location."""
+    """Return a deterministic SHA-256 cache key covering inputs, etags, dates, and location."""
     parts: list[object] = [format_version, kind, list(names), list(etags), caption_date_iso]
     cleaned_loc = caption_location.strip() if caption_location else ""
     if cleaned_loc:
         parts.append(cleaned_loc)
+    cleaned_secondary = caption_date_secondary_iso.strip() if caption_date_secondary_iso else ""
+    if cleaned_secondary:
+        parts.append(f"date2:{cleaned_secondary}")
     payload = json.dumps(parts, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

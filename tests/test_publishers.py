@@ -1081,6 +1081,87 @@ def test_publish_local_pair_location_and_missing_geo_dependency_fallback(
         validate_schema2_manifest(res.manifest)
 
 
+def test_sync_and_publish_pairs_cross_year_same_location_portraits_and_preserves_schema2(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from photo_app.sources import SourceListing, SourcePhoto
+
+    def _make_portrait_bytes(
+        dt: str, lat_dms: tuple[float, float, float], color: tuple[int, int, int]
+    ) -> bytes:
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[36867] = dt
+        gps_ifd = exif.get_ifd(0x8825)
+        gps_ifd[1] = "N"
+        gps_ifd[2] = lat_dms
+        gps_ifd[3] = "W"
+        gps_ifd[4] = (5.0, 28.0, 48.0)
+        buf = io.BytesIO()
+        img = Image.new("RGB", (900, 1200), color)
+        # Draw a distinct vertical gradient so dhash differs cleanly between photos
+        for x in range(900):
+            val = (color[0] + x) % 255 if color[0] > 100 else (color[2] + (900 - x)) % 255
+            img.putpixel((x, 100), (val, color[1], color[2]))
+        try:
+            img.save(buf, format="JPEG", quality=90, exif=exif)
+        finally:
+            img.close()
+        return buf.getvalue()
+
+    bytes_2022 = _make_portrait_bytes("2022:05:15 14:30:00", (50.0, 12.0, 45.0), (50, 120, 180))
+    bytes_2026 = _make_portrait_bytes("2026:05:18 16:00:00", (50.0, 13.0, 0.0), (180, 110, 60))
+    payloads = {
+        "Trips/st_ives_2026.jpg": bytes_2026,
+        "Archive/st_ives_2022.jpg": bytes_2022,
+    }
+
+    class _CrossYearSource:
+        def list_photos(self) -> SourceListing:
+            return SourceListing(
+                photos=tuple(
+                    SourcePhoto(
+                        rel_path=rel,
+                        fingerprint=PhotoFingerprint(
+                            size=len(raw), mtime=1700000000.0, etag=f'"{rel}"'
+                        ),
+                        local_path=None,
+                    )
+                    for rel, raw in payloads.items()
+                )
+            )
+
+        def fetch_bytes(self, photo: SourcePhoto) -> bytes:
+            return payloads[photo.rel_path]
+
+    class _FixedResolver:
+        def resolve(self, latitude: float, longitude: float) -> str | None:
+            return "St Ives, United Kingdom"
+
+    output_dir = tmp_path / "published"
+    db_path = tmp_path / "state" / "catalog.db"
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    with PhotoCatalog(db_path) as catalog:
+        res = sync_and_publish(
+            source=_CrossYearSource(),
+            catalog=catalog,
+            output_dir=output_dir,
+            origin="nc.example.test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+            location_resolver=_FixedResolver(),
+        )
+        assert len(res.manifest["items"]) == 1
+        item = res.manifest["items"][0]
+        assert item["kind"] == "pair"
+        # Chronological left-to-right ordering: 2022 ("then") -> 2026 ("now")
+        assert item["sources"] == ["Archive/st_ives_2022.jpg", "Trips/st_ives_2026.jpg"]
+        assert item["date"] == "2022-05-15"
+        assert item["location"] == "St Ives, United Kingdom"
+        validate_schema2_manifest(res.manifest)
+
+
 def test_publishers_modules_have_no_cli_or_ml_imports() -> None:
     pub_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "publishers"
     forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")

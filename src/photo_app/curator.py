@@ -22,6 +22,9 @@ SlideKind = Literal["single", "pair", "backdrop"]
 DEFAULT_PAIR_ASPECT_TOLERANCE = 0.15
 DEFAULT_PAIR_MAX_GAP_SECONDS = 7200.0
 DEFAULT_PAIR_MIN_SIMILARITY = 0.75
+DEFAULT_LOCATION_CLUSTER_RADIUS_KM = 15.0
+DEFAULT_LOCATION_RUN_MAX_LEN = 3
+DEFAULT_SIMILAR_TIME_DAYS = 7
 DEFAULT_DAY_CEILING = 12
 DEFAULT_MONTH_SHARE_CEILING = 0.25
 DEFAULT_SLIDE_CAP = 300
@@ -30,6 +33,7 @@ DEFAULT_RECENCY_HALF_LIFE_DAYS = 548
 DEFAULT_ON_THIS_MONTH_PEAK = 1.6
 DEFAULT_ON_THIS_MONTH_SIGMA_DAYS = 10.0
 DEFAULT_DAY_ORDER_BUCKETS = 5
+_EARTH_RADIUS_KM = 6371.0088
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +45,9 @@ class CurationConfig:
     pair_aspect_tolerance: float = DEFAULT_PAIR_ASPECT_TOLERANCE
     pair_max_gap_seconds: float = DEFAULT_PAIR_MAX_GAP_SECONDS
     pair_min_similarity: float = DEFAULT_PAIR_MIN_SIMILARITY
+    location_cluster_radius_km: float = DEFAULT_LOCATION_CLUSTER_RADIUS_KM
+    location_run_max_len: int = DEFAULT_LOCATION_RUN_MAX_LEN
+    allow_cross_year_location_pairs: bool = True
     day_ceiling: int = DEFAULT_DAY_CEILING
     month_share_ceiling: float = DEFAULT_MONTH_SHARE_CEILING
     slide_cap: int = DEFAULT_SLIDE_CAP
@@ -62,6 +69,13 @@ class CurationConfig:
             raise ValueError("pair_max_gap_seconds must be non-negative")
         if not (-1.0 <= self.pair_min_similarity <= 1.0):
             raise ValueError("pair_min_similarity must be in [-1.0, 1.0]")
+        if (
+            not math.isfinite(self.location_cluster_radius_km)
+            or self.location_cluster_radius_km < 0.0
+        ):
+            raise ValueError("location_cluster_radius_km must be non-negative and finite")
+        if self.location_run_max_len <= 0:
+            raise ValueError("location_run_max_len must be positive")
         if self.day_ceiling <= 0:
             raise ValueError("day_ceiling must be positive")
         if not (0.0 < self.month_share_ceiling <= 1.0):
@@ -98,6 +112,9 @@ class CuratorCandidate:
     last_shown_at: datetime | None = None
     show_count: int = 0
     embedding: tuple[float, ...] | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    location: str | None = None
 
     @property
     def aspect(self) -> float:
@@ -131,6 +148,9 @@ class CuratorCandidate:
             user_override=entry.user_override,
             last_shown_at=entry.last_shown_at,
             show_count=entry.show_count,
+            latitude=entry.latitude,
+            longitude=entry.longitude,
+            location=entry.location,
         )
 
 
@@ -144,6 +164,7 @@ class Slide:
     captured_at: datetime | None
     score: float
     cluster: int
+    location_cluster: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +290,73 @@ def _cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float |
     return sim
 
 
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Return great-circle distance in kilometers between two WGS84 coordinates."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * _EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _valid_coords(latitude: float | None, longitude: float | None) -> tuple[float, float] | None:
+    if latitude is None or longitude is None:
+        return None
+    if not (math.isfinite(latitude) and math.isfinite(longitude)):
+        return None
+    if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+        return None
+    return (latitude, longitude)
+
+
+def _norm_location(location: str | None) -> str | None:
+    if not location:
+        return None
+    cleaned = location.strip().casefold()
+    return cleaned or None
+
+
+def _day_of_year_distance(left: datetime, right: datetime) -> int:
+    d1 = left.timetuple().tm_yday
+    d2 = right.timetuple().tm_yday
+    raw = abs(d1 - d2)
+    return min(raw, 366 - raw)
+
+
+def _same_broad_location(
+    left: CuratorCandidate,
+    right: CuratorCandidate,
+    *,
+    radius_km: float,
+) -> bool | None:
+    """Return True if candidates share a broad area, False if GPS is distant, else None."""
+    c_left = _valid_coords(left.latitude, left.longitude)
+    c_right = _valid_coords(right.latitude, right.longitude)
+    if c_left is not None and c_right is not None:
+        if radius_km <= 0.0:
+            return None
+        return haversine_km(c_left[0], c_left[1], c_right[0], c_right[1]) <= radius_km
+    loc_left = _norm_location(left.location)
+    loc_right = _norm_location(right.location)
+    if loc_left is not None and loc_right is not None and loc_left == loc_right:
+        return True
+    return None
+
+
+def _passes_similarity_gate(
+    left: CuratorCandidate,
+    right: CuratorCandidate,
+    *,
+    min_similarity: float,
+) -> bool:
+    if left.embedding is not None and right.embedding is not None:
+        sim = _cosine_similarity(left.embedding, right.embedding)
+        if sim is None or sim < min_similarity:
+            return False
+    return True
+
+
 def _can_pair(
     left: CuratorCandidate,
     right: CuratorCandidate,
@@ -278,7 +366,9 @@ def _can_pair(
     """Return True when two portraits share a capture moment and pass optional similarity gate.
 
     Undated portraits (``captured_at is None`` on either side) never pair and fall back to
-    single ``backdrop`` slides rather than risking unrelated pairings.
+    single ``backdrop`` slides rather than risking unrelated pairings. When both portraits have
+    GPS coordinates and ``location_cluster_radius_km > 0``, distant portraits do not pair even
+    on the same day, while nearby portraits may pair across folder/midnight boundaries.
     """
     if right.aspect >= 1.0:
         return False
@@ -289,15 +379,34 @@ def _can_pair(
     gap_seconds = abs((right.captured_at - left.captured_at).total_seconds())
     if gap_seconds > config.pair_max_gap_seconds:
         return False
+    loc_match = _same_broad_location(left, right, radius_km=config.location_cluster_radius_km)
+    if loc_match is False:
+        return False
     same_folder = PurePosixPath(left.rel_path).parent == PurePosixPath(right.rel_path).parent
     same_day = left.captured_at.date() == right.captured_at.date()
-    if not (same_folder or same_day):
+    if not (same_folder or same_day or loc_match is True):
         return False
-    if left.embedding is not None and right.embedding is not None:
-        sim = _cosine_similarity(left.embedding, right.embedding)
-        if sim is None or sim < config.pair_min_similarity:
-            return False
-    return True
+    return _passes_similarity_gate(left, right, min_similarity=config.pair_min_similarity)
+
+
+def _can_pair_cross_year(
+    left: CuratorCandidate,
+    right: CuratorCandidate,
+    *,
+    config: CurationConfig,
+) -> bool:
+    """Return True when two portraits from different years share broadly the same location."""
+    if right.aspect >= 1.0:
+        return False
+    if abs(left.aspect - right.aspect) > config.pair_aspect_tolerance:
+        return False
+    if left.captured_at is None or right.captured_at is None:
+        return False
+    if left.captured_at.year == right.captured_at.year:
+        return False
+    if _same_broad_location(left, right, radius_km=config.location_cluster_radius_km) is not True:
+        return False
+    return _passes_similarity_gate(left, right, min_similarity=config.pair_min_similarity)
 
 
 def _build_slides(
@@ -310,7 +419,9 @@ def _build_slides(
     ordered = sorted(survivors, key=lambda cand: (cand.captured_at or datetime.min, cand.rel_path))
     used: set[int] = set()
     slides: list[Slide] = []
+    unpaired_portraits: list[int] = []
 
+    # Pass 1: landscapes and capture-moment portrait pairs.
     for idx, cand in enumerate(ordered):
         if idx in used:
             continue
@@ -348,17 +459,7 @@ def _build_slides(
                     break
 
         if partner_idx is None:
-            slides.append(
-                Slide(
-                    key=cand.rel_path,
-                    kind="backdrop",
-                    names=(cand.rel_path,),
-                    captured_at=cand.captured_at,
-                    score=scores[cand.rel_path],
-                    cluster=cluster_ids[cand.rel_path],
-                )
-            )
-            used.add(idx)
+            unpaired_portraits.append(idx)
             continue
 
         partner = ordered[partner_idx]
@@ -380,7 +481,142 @@ def _build_slides(
             )
         )
 
+    # Pass 2: optional cross-year same-location diptychs ("then & now") for remaining portraits.
+    if config.allow_cross_year_location_pairs and len(unpaired_portraits) >= 2:
+        for pos, idx in enumerate(unpaired_portraits):
+            if idx in used:
+                continue
+            cand = ordered[idx]
+            if cand.captured_at is None:
+                continue
+            best_partner: int | None = None
+            best_rank: tuple[int, float, str] | None = None
+            for probe_idx in unpaired_portraits[pos + 1 :]:
+                if probe_idx in used:
+                    continue
+                probe = ordered[probe_idx]
+                if not _can_pair_cross_year(cand, probe, config=config):
+                    continue
+                assert probe.captured_at is not None
+                rank = (
+                    _day_of_year_distance(cand.captured_at, probe.captured_at),
+                    -scores[probe.rel_path],
+                    probe.rel_path,
+                )
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_partner = probe_idx
+            if best_partner is None:
+                continue
+            partner = ordered[best_partner]
+            used.add(idx)
+            used.add(best_partner)
+            # Chronological left-to-right ("then -> now") order.
+            pair_names = (cand.rel_path, partner.rel_path)
+            pair_key = f"{pair_names[0]}|{pair_names[1]}"
+            dates = [dt for dt in (cand.captured_at, partner.captured_at) if dt is not None]
+            pair_captured_at = min(dates) if dates else None
+            pair_score = (scores[cand.rel_path] + scores[partner.rel_path]) / 2.0
+            slides.append(
+                Slide(
+                    key=pair_key,
+                    kind="pair",
+                    names=pair_names,
+                    captured_at=pair_captured_at,
+                    score=pair_score,
+                    cluster=-1,
+                )
+            )
+
+    # Remaining unpaired portraits fall back to single backdrop slides.
+    for idx in unpaired_portraits:
+        if idx in used:
+            continue
+        cand = ordered[idx]
+        slides.append(
+            Slide(
+                key=cand.rel_path,
+                kind="backdrop",
+                names=(cand.rel_path,),
+                captured_at=cand.captured_at,
+                score=scores[cand.rel_path],
+                cluster=cluster_ids[cand.rel_path],
+            )
+        )
+        used.add(idx)
+
     return slides
+
+
+def _assign_location_clusters(
+    slides: Sequence[Slide],
+    cand_by_name: Mapping[str, CuratorCandidate],
+    *,
+    radius_km: float,
+) -> tuple[Slide, ...]:
+    """Deterministically cluster slides by coarse GPS anchor radius with label fallback."""
+    anchors: list[tuple[int, float, float]] = []
+    label_to_cluster: dict[str, int] = {}
+    next_cluster_id = 0
+    clustered: list[Slide] = []
+
+    for slide in slides:
+        coords_list = [
+            coords
+            for name in slide.names
+            if (cand := cand_by_name.get(name)) is not None
+            and (coords := _valid_coords(cand.latitude, cand.longitude)) is not None
+        ]
+        norm_loc = next(
+            (
+                loc
+                for name in slide.names
+                if (cand := cand_by_name.get(name)) is not None
+                and (loc := _norm_location(cand.location)) is not None
+            ),
+            None,
+        )
+
+        assigned: int | None = None
+        if coords_list and radius_km > 0.0:
+            avg_lat = sum(lat for lat, _ in coords_list) / len(coords_list)
+            avg_lon = sum(lon for _, lon in coords_list) / len(coords_list)
+            best_cid: int | None = None
+            best_dist = radius_km
+            for cid, a_lat, a_lon in anchors:
+                dist = haversine_km(avg_lat, avg_lon, a_lat, a_lon)
+                if dist <= best_dist:
+                    best_dist = dist
+                    best_cid = cid
+            if best_cid is not None:
+                assigned = best_cid
+            else:
+                assigned = next_cluster_id
+                next_cluster_id += 1
+                anchors.append((assigned, avg_lat, avg_lon))
+            if norm_loc is not None and norm_loc not in label_to_cluster:
+                label_to_cluster[norm_loc] = assigned
+        elif norm_loc is not None:
+            if norm_loc in label_to_cluster:
+                assigned = label_to_cluster[norm_loc]
+            else:
+                assigned = next_cluster_id
+                next_cluster_id += 1
+                label_to_cluster[norm_loc] = assigned
+
+        clustered.append(
+            Slide(
+                key=slide.key,
+                kind=slide.kind,
+                names=slide.names,
+                captured_at=slide.captured_at,
+                score=slide.score,
+                cluster=slide.cluster,
+                location_cluster=assigned,
+            )
+        )
+
+    return tuple(clustered)
 
 
 def _trim_with_reserve[T](
@@ -548,9 +784,14 @@ def select_slides(
     else:
         capped_slides = month_survivors
 
-    # Step 6: deterministic return order and day coverage accounting.
-    final_slides = tuple(
-        sorted(capped_slides, key=lambda slide: (slide.captured_at or datetime.min, slide.key))
+    # Step 6: deterministic return order, spatial location clustering, and day coverage.
+    ordered_slides = sorted(
+        capped_slides, key=lambda slide: (slide.captured_at or datetime.min, slide.key)
+    )
+    final_slides = _assign_location_clusters(
+        ordered_slides,
+        cand_by_name,
+        radius_km=config.location_cluster_radius_km,
     )
     covered_dates = {
         cand_by_name[name].captured_at.date()  # type: ignore[union-attr]
@@ -566,17 +807,79 @@ def select_slides(
     )
 
 
+def _burst_queue_feasible(
+    counts: Counter[int],
+    *,
+    remaining: int,
+    last_cluster: int,
+) -> bool:
+    for cid, cnt in counts.items():
+        if cnt <= 0:
+            continue
+        limit = (
+            remaining // 2 if (last_cluster >= 0 and cid == last_cluster) else (remaining + 1) // 2
+        )
+        if cnt > limit:
+            return False
+    return True
+
+
+def _companion_rank(lead: Slide, other: Slide) -> tuple[int, float, float, str]:
+    if lead.captured_at is not None and other.captured_at is not None:
+        if other.captured_at.year != lead.captured_at.year:
+            return (
+                0,
+                float(_day_of_year_distance(lead.captured_at, other.captured_at)),
+                -other.score,
+                other.key,
+            )
+        gap_seconds = abs((other.captured_at - lead.captured_at).total_seconds())
+        if gap_seconds <= DEFAULT_SIMILAR_TIME_DAYS * 86400.0:
+            return (1, gap_seconds, -other.score, other.key)
+    return (2, 0.0, -other.score, other.key)
+
+
+def _order_run_burst_safe(run: Sequence[Slide], prev_cluster: int) -> list[Slide]:
+    chronological = sorted(run, key=lambda s: (s.captured_at or datetime.min, s.key))
+    ok = True
+    prev = prev_cluster
+    for slide in chronological:
+        if prev >= 0 and slide.cluster == prev:
+            ok = False
+            break
+        prev = slide.cluster
+    if ok:
+        return chronological
+    return list(run)
+
+
+def _decrement_burst_count(counts: Counter[int], cluster_id: int) -> None:
+    if cluster_id >= 0:
+        counts[cluster_id] -= 1
+        if counts[cluster_id] <= 0:
+            del counts[cluster_id]
+
+
 def day_order(
     selection: Selection,
     *,
     seed: date,
     buckets_count: int = DEFAULT_DAY_ORDER_BUCKETS,
+    location_run_max_len: int = DEFAULT_LOCATION_RUN_MAX_LEN,
 ) -> list[str]:
-    """Order slides into a deterministic daily playlist separating consecutive burst clusters."""
+    """Order slides into a deterministic daily playlist separating consecutive burst clusters.
+
+    When slides carry ``location_cluster`` labels and ``location_run_max_len > 1``, slides from
+    broadly the same location are grouped into bounded chronological mini-runs (preferring
+    cross-year revisits and similar-time trips) while preventing any single location from
+    dominating consecutive slots.
+    """
     if not selection.slides:
         return []
     if buckets_count <= 0:
         raise ValueError("buckets_count must be positive")
+    if location_run_max_len <= 0:
+        raise ValueError("location_run_max_len must be positive")
 
     ordered = sorted(selection.slides, key=lambda slide: (-slide.score, slide.key))
     total = len(ordered)
@@ -598,13 +901,54 @@ def day_order(
             if round_idx < len(bucket):
                 interleaved.append(bucket[round_idx])
 
+    has_locations = location_run_max_len > 1 and any(
+        slide.location_cluster is not None for slide in interleaved
+    )
+
     result: list[Slide] = []
     queue = list(interleaved)
     counts = Counter(slide.cluster for slide in queue if slide.cluster >= 0)
+
+    if not has_locations:
+        while queue:
+            prev_cluster = result[-1].cluster if result else -1
+            remaining = len(queue)
+            # Pigeonhole guard: emit any cluster exceeding half the remaining slots.
+            forced_cluster = next(
+                (
+                    cluster_id
+                    for cluster_id, count in counts.items()
+                    if count > remaining // 2 and (prev_cluster < 0 or cluster_id != prev_cluster)
+                ),
+                None,
+            )
+            nxt = queue.pop(0)
+            if forced_cluster is not None:
+                if nxt.cluster != forced_cluster:
+                    swap_idx = next(
+                        pos for pos, other in enumerate(queue) if other.cluster == forced_cluster
+                    )
+                    queue[swap_idx], nxt = nxt, queue[swap_idx]
+            elif prev_cluster >= 0 and nxt.cluster == prev_cluster:
+                alt_idx = next(
+                    (
+                        pos
+                        for pos, other in enumerate(queue)
+                        if other.cluster < 0 or other.cluster != prev_cluster
+                    ),
+                    None,
+                )
+                if alt_idx is not None:
+                    queue[alt_idx], nxt = nxt, queue[alt_idx]
+
+            _decrement_burst_count(counts, nxt.cluster)
+            result.append(nxt)
+        return [slide.key for slide in result]
+
+    last_run_loc: int | None = None
     while queue:
         prev_cluster = result[-1].cluster if result else -1
         remaining = len(queue)
-        # Pigeonhole guard: if a cluster holds > remaining // 2 slots, emit it now to stay solvable.
         forced_cluster = next(
             (
                 cluster_id
@@ -613,29 +957,86 @@ def day_order(
             ),
             None,
         )
-        nxt = queue.pop(0)
+
+        lead_idx: int | None = None
         if forced_cluster is not None:
-            if nxt.cluster != forced_cluster:
-                swap_idx = next(
-                    pos for pos, other in enumerate(queue) if other.cluster == forced_cluster
-                )
-                queue[swap_idx], nxt = nxt, queue[swap_idx]
-        elif prev_cluster >= 0 and nxt.cluster == prev_cluster:
-            alt_idx = next(
+            lead_idx = next(
                 (
                     pos
                     for pos, other in enumerate(queue)
-                    if other.cluster < 0 or other.cluster != prev_cluster
+                    if other.cluster == forced_cluster
+                    and (last_run_loc is None or other.location_cluster != last_run_loc)
                 ),
                 None,
             )
-            if alt_idx is not None:
-                queue[alt_idx], nxt = nxt, queue[alt_idx]
+            if lead_idx is None:
+                lead_idx = next(
+                    pos for pos, other in enumerate(queue) if other.cluster == forced_cluster
+                )
+        else:
+            if last_run_loc is not None:
+                lead_idx = next(
+                    (
+                        pos
+                        for pos, other in enumerate(queue)
+                        if other.location_cluster != last_run_loc
+                        and (prev_cluster < 0 or other.cluster < 0 or other.cluster != prev_cluster)
+                    ),
+                    None,
+                )
+            if lead_idx is None:
+                lead_idx = next(
+                    (
+                        pos
+                        for pos, other in enumerate(queue)
+                        if prev_cluster < 0 or other.cluster < 0 or other.cluster != prev_cluster
+                    ),
+                    0,
+                )
 
-        if nxt.cluster >= 0:
-            counts[nxt.cluster] -= 1
-            if counts[nxt.cluster] == 0:
-                del counts[nxt.cluster]
-        result.append(nxt)
+        lead = queue.pop(lead_idx)
+        _decrement_burst_count(counts, lead.cluster)
+
+        loc = lead.location_cluster
+        if loc is None:
+            result.append(lead)
+            last_run_loc = None
+            continue
+
+        run: list[Slide] = [lead]
+        # Pull up to location_run_max_len - 1 companions from the same location cluster.
+        while len(run) < location_run_max_len:
+            ranked_candidates = sorted(
+                (
+                    (_companion_rank(lead, other), pos)
+                    for pos, other in enumerate(queue)
+                    if other.location_cluster == loc
+                ),
+                key=lambda item: item[0],
+            )
+            picked_pos: int | None = None
+            for _, pos in ranked_candidates:
+                cand_slide = queue[pos]
+                if run[-1].cluster >= 0 and cand_slide.cluster == run[-1].cluster:
+                    continue
+                trial_run = _order_run_burst_safe([*run, cand_slide], prev_cluster)
+                trial_counts = counts.copy()
+                _decrement_burst_count(trial_counts, cand_slide.cluster)
+                if _burst_queue_feasible(
+                    trial_counts,
+                    remaining=len(queue) - 1,
+                    last_cluster=trial_run[-1].cluster,
+                ):
+                    picked_pos = pos
+                    break
+            if picked_pos is None:
+                break
+            companion = queue.pop(picked_pos)
+            _decrement_burst_count(counts, companion.cluster)
+            run.append(companion)
+
+        ordered_run = _order_run_burst_safe(run, prev_cluster)
+        result.extend(ordered_run)
+        last_run_loc = loc
 
     return [slide.key for slide in result]

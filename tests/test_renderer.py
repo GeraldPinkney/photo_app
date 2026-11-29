@@ -197,3 +197,65 @@ def test_location_caption_lines_render_key_and_slide_rendering() -> None:
     bottom_px = rendered.getpixel((960, 1190))
     assert isinstance(top_px, tuple) and isinstance(bottom_px, tuple)
     assert bottom_px[0] < top_px[0]
+
+
+def test_caption_lines_and_render_key_support_cross_year_secondary_date() -> None:
+    dt_2022 = datetime(2022, 5, 15, 14, 0, 0)
+    dt_2026 = datetime(2026, 5, 18, 16, 0, 0)
+
+    # Different years render chronological "earlier · later" date line with location underneath
+    assert caption_lines(
+        dt_2022,
+        "2022/05/IMG_1.jpg",
+        location="St Ives, United Kingdom",
+        captured_at_secondary=dt_2026,
+    ) == ("15 May 2022 \u00b7 18 May 2026", "St Ives, United Kingdom")
+
+    # Even if passed reversed, chronological order is preserved
+    assert caption_lines(
+        dt_2026,
+        "2026/05/IMG_2.jpg",
+        location="St Ives, United Kingdom",
+        captured_at_secondary=dt_2022,
+    ) == ("15 May 2022 \u00b7 18 May 2026", "St Ives, United Kingdom")
+
+    # Same year stays a single date line (existing behavior preserved)
+    assert caption_lines(
+        dt_2026,
+        "2026/05/IMG_2.jpg",
+        location="St Ives, United Kingdom",
+        captured_at_secondary=datetime(2026, 5, 19, 10, 0, 0),
+    ) == ("18 May 2026", "St Ives, United Kingdom")
+
+    # render_key invalidates when caption_date_secondary_iso is added or changed
+    k_single_date = render_key(
+        "pair",
+        ["a.jpg", "b.jpg"],
+        ['"e1"', '"e2"'],
+        "2022-05-15",
+        caption_location="St Ives, United Kingdom",
+    )
+    k_cross_year = render_key(
+        "pair",
+        ["a.jpg", "b.jpg"],
+        ['"e1"', '"e2"'],
+        "2022-05-15",
+        caption_date_secondary_iso="2026-05-18",
+        caption_location="St Ives, United Kingdom",
+    )
+    assert k_single_date != k_cross_year
+
+    # render_slide accepts captured_at_secondary for pair slides
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    left = Image.new("RGB", (600, 900), (140, 140, 140))
+    right = Image.new("RGB", (600, 900), (160, 160, 160))
+    rendered = render_slide(
+        "pair",
+        [left, right],
+        dt_2022,
+        "2022/05/IMG_1.jpg",
+        location="St Ives, United Kingdom",
+        captured_at_secondary=dt_2026,
+        config=cfg,
+    )
+    assert rendered.size == (1920, 1200)
