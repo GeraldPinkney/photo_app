@@ -146,3 +146,54 @@ def test_slide_name_render_key_and_progressive_jpeg_fallback(tmp_path: Path) -> 
     assert size_low < size_high
     with Image.open(out_low) as saved_low:
         assert saved_low.info.get("progressive") == 1
+
+
+def test_location_caption_lines_render_key_and_slide_rendering() -> None:
+    dt = datetime(2026, 5, 15, 14, 30, 0)
+    # Geotagged photo in YYYY/MM folder displays both date and resolved location
+    assert caption_lines(dt, "2026/05/IMG_0001.jpg", location="St Ives, United Kingdom") == (
+        "15 May 2026",
+        "St Ives, United Kingdom",
+    )
+    # Undated but geotagged photo displays its location
+    assert caption_lines(None, "2026/05/IMG_0001.jpg", location="St Ives, United Kingdom") == (
+        "St Ives, United Kingdom",
+    )
+    # Missing location falls back to non-date folder place_name
+    assert caption_lines(dt, "2026/Cornwall/beach.jpg", location=None) == (
+        "15 May 2026",
+        "Cornwall",
+    )
+    # Resolved GPS location overrides generic or named folder label
+    assert caption_lines(dt, "2026/Holiday/beach.jpg", location="Edinburgh, United Kingdom") == (
+        "15 May 2026",
+        "Edinburgh, United Kingdom",
+    )
+
+    # render_key invalidates when caption_location is added or changed
+    k_none = render_key("single", ["a.jpg"], ['"e1"'], "2026-05-15")
+    k_loc1 = render_key(
+        "single", ["a.jpg"], ['"e1"'], "2026-05-15", caption_location="St Ives, United Kingdom"
+    )
+    k_loc2 = render_key(
+        "single", ["a.jpg"], ['"e1"'], "2026-05-15", caption_location="Penzance, United Kingdom"
+    )
+    assert k_none != k_loc1
+    assert k_loc1 != k_loc2
+
+    # render_slide accepts location and draws bottom caption scrim cleanly
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    img = Image.new("RGB", (600, 400), (180, 180, 180))
+    rendered = render_slide(
+        "single",
+        [img],
+        dt,
+        "2026/05/IMG_0001.jpg",
+        location="St Ives, United Kingdom",
+        config=cfg,
+    )
+    assert rendered.size == (1920, 1200)
+    top_px = rendered.getpixel((960, 20))
+    bottom_px = rendered.getpixel((960, 1190))
+    assert isinstance(top_px, tuple) and isinstance(bottom_px, tuple)
+    assert bottom_px[0] < top_px[0]

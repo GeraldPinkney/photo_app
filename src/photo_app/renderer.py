@@ -216,12 +216,22 @@ def place_name(rel_path: str) -> str | None:
     return segment
 
 
-def caption_lines(captured_at: datetime | None, rel_path: str) -> tuple[str, ...]:
-    """Return locale-independent date and optional place caption lines, or ``()`` when undated."""
+def caption_lines(
+    captured_at: datetime | None,
+    rel_path: str,
+    *,
+    location: str | None = None,
+) -> tuple[str, ...]:
+    """Return locale-independent date and optional place caption lines.
+
+    When ``location`` (e.g. resolved from EXIF GPS) is supplied it takes precedence over
+    folder-derived :func:`place_name`, and even undated photos display their resolved location.
+    """
+    cleaned_loc = location.strip() if location else ""
     if captured_at is None:
-        return ()
+        return (cleaned_loc,) if cleaned_loc else ()
     date_line = f"{captured_at.day} {_MONTH_NAMES[captured_at.month]} {captured_at.year}"
-    place = place_name(rel_path)
+    place = cleaned_loc or place_name(rel_path)
     if place:
         return (date_line, place)
     return (date_line,)
@@ -300,6 +310,7 @@ def render_slide(
     captured_at: datetime | None,
     rel_path: str,
     *,
+    location: str | None = None,
     config: DisplayConfig = DEFAULT_DISPLAY_CONFIG,
 ) -> Image.Image:
     """Render a full RGB slide of ``config.canvas`` dimensions and apply its caption once."""
@@ -318,7 +329,11 @@ def render_slide(
     else:
         raise ValueError(f"unknown slide kind: {kind!r}")
 
-    return draw_caption(canvas, caption_lines(captured_at, rel_path), config=config)
+    return draw_caption(
+        canvas,
+        caption_lines(captured_at, rel_path, location=location),
+        config=config,
+    )
 
 
 def slide_name(kind: str, cache_names: Sequence[str]) -> str:
@@ -346,13 +361,15 @@ def render_key(
     etags: Sequence[str],
     caption_date_iso: str | None,
     *,
+    caption_location: str | None = None,
     format_version: int = FORMAT_VERSION,
 ) -> str:
-    """Return a deterministic SHA-256 cache key covering format version, inputs, etags, and date."""
-    payload = json.dumps(
-        [format_version, kind, list(names), list(etags), caption_date_iso],
-        separators=(",", ":"),
-    )
+    """Return a deterministic SHA-256 cache key covering inputs, etags, date, and location."""
+    parts: list[object] = [format_version, kind, list(names), list(etags), caption_date_iso]
+    cleaned_loc = caption_location.strip() if caption_location else ""
+    if cleaned_loc:
+        parts.append(cleaned_loc)
+    payload = json.dumps(parts, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

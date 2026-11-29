@@ -243,22 +243,24 @@ def load_upright_rgb(path: Path) -> Image.Image:
 
 
 def extract_exif_and_image(
-    path: Path,
+    source: Path | bytes,
     *,
     name_hint: str | None = None,
 ) -> tuple[ExifMetadata, Image.Image | None, str | None]:
-    """Decode ``path`` once to return EXIF metadata and an upright RGB image.
+    """Decode ``source`` (file path or raw bytes) once to return EXIF metadata and upright RGB.
 
     Never raises on corrupt or missing inputs; returns ``(meta, None, error)``
     with filename-fallback ``captured_at`` preserved when possible.
     """
-    hint = name_hint if name_hint is not None else path.name
+    import io
+
+    hint = name_hint if name_hint is not None else (source.name if isinstance(source, Path) else "")
     register_heif_opener()
     opened: Image.Image | None = None
     transposed: Image.Image | None = None
     rgb: Image.Image | None = None
     try:
-        opened = Image.open(path)
+        opened = Image.open(io.BytesIO(source)) if isinstance(source, bytes) else Image.open(source)
         raw_exif = opened.getexif()
         transposed = ImageOps.exif_transpose(opened)
         rgb = to_rgb(transposed)

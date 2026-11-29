@@ -218,7 +218,7 @@ def test_catalog_initializes_wal_schema_and_migrations_idempotently(tmp_path: Pa
         versions = [
             row[0] for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
         ]
-        assert versions == [CATALOG_SCHEMA_VERSION]
+        assert versions == list(range(1, CATALOG_SCHEMA_VERSION + 1))
     finally:
         conn.close()
 
@@ -662,3 +662,75 @@ def test_catalog_edge_cases_missing_rows_errored_reuse_and_db_check_constraint(
             )
     finally:
         conn.close()
+
+
+def test_catalog_persists_gps_and_location_and_migrates_v1_database(tmp_path: Path) -> None:
+    assert CATALOG_SCHEMA_VERSION >= 2
+
+    # 1. Fresh DB round-trips latitude, longitude, and resolved location
+    fresh_db = tmp_path / "fresh" / "catalog.db"
+    src = _save_jpeg(tmp_path / "lib" / "2026" / "05" / "st_ives.jpg", size=(1600, 1200))
+    photo = _make_photo(src, "2026/05/st_ives.jpg", etag='"gps-1"')
+    analysis = PhotoAnalysis(
+        photo=photo,
+        exif=ExifMetadata(
+            captured_at=datetime(2026, 5, 15, 14, 30, 0),
+            width=1600,
+            height=1200,
+            latitude=50.2125,
+            longitude=-5.48,
+        ),
+        quality=QualityReport(width=1600, height=1200, luma=130.0, sharpness=320.0),
+        dhash=0x1234567890ABCDEF,
+    )
+    with PhotoCatalog(fresh_db) as catalog:
+        saved = catalog.checkpoint_analysis(analysis, location="St Ives, United Kingdom")
+        assert saved.latitude == pytest.approx(50.2125)
+        assert saved.longitude == pytest.approx(-5.48)
+        assert saved.location == "St Ives, United Kingdom"
+
+        loaded = catalog.get("2026/05/st_ives.jpg")
+        assert loaded is not None
+        assert loaded.latitude == pytest.approx(50.2125)
+        assert loaded.longitude == pytest.approx(-5.48)
+        assert loaded.location == "St Ives, United Kingdom"
+
+    # 2. Pre-existing v1 catalog.db migrates cleanly to v2 without losing overrides or history
+    legacy_db = tmp_path / "legacy" / "catalog.db"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    from photo_app.catalog import _MIGRATION_V1_SQL
+
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        for stmt in _MIGRATION_V1_SQL.split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
+        now_iso = datetime.now(UTC).isoformat()
+        conn.execute("INSERT INTO schema_migrations VALUES (1, ?)", (now_iso,))
+        conn.execute(
+            """
+            INSERT INTO photos (
+                rel_path, local_cache_name, etag, mtime, size,
+                schema_version, analyzer_version, width, height,
+                user_override, override_note, show_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 1, 1, 1920, 1200, 'favorite', 'keep me', 3, ?)
+            """,
+            ("legacy.jpg", "abc-legacy.jpg", '"e0"', 100.0, 500, now_iso),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with PhotoCatalog(legacy_db) as migrated:
+        assert migrated.schema_version() == CATALOG_SCHEMA_VERSION
+        row = migrated.get("legacy.jpg")
+        assert row is not None
+        assert row.user_override == "favorite"
+        assert row.override_note == "keep me"
+        assert row.show_count == 3
+        assert row.latitude is None
+        assert row.longitude is None
+        assert row.location is None

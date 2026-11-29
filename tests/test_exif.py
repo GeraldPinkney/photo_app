@@ -208,3 +208,29 @@ def test_register_heif_opener_is_optional_and_idempotent(
     monkeypatch.setattr(exif_mod, "_heif_registered", None)
     monkeypatch.setitem(sys.modules, "pillow_heif", None)
     assert register_heif_opener() is False
+
+
+def test_extract_exif_and_image_accepts_raw_bytes_preserving_gps() -> None:
+    import io
+
+    from photo_app.analyzers.exif import extract_exif_and_image
+
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[36867] = "2026:05:15 14:30:00"
+    gps_ifd = exif.get_ifd(0x8825)
+    gps_ifd[1] = "N"
+    gps_ifd[2] = (50.0, 12.0, 45.0)
+    gps_ifd[3] = "W"
+    gps_ifd[4] = (5.0, 28.0, 48.0)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), color=(40, 120, 180)).save(buf, format="JPEG", exif=exif)
+    raw_bytes = buf.getvalue()
+
+    meta, img, err = extract_exif_and_image(raw_bytes, name_hint="2026/05/IMG_0001.jpg")
+    assert err is None
+    assert img is not None
+    img.close()
+    assert meta.captured_at == datetime(2026, 5, 15, 14, 30, 0)
+    assert meta.latitude == pytest.approx(50.2125, abs=1e-4)
+    assert meta.longitude == pytest.approx(-5.48, abs=1e-4)
