@@ -14,6 +14,7 @@ from photo_app.analyzers.exif import (
     load_upright_rgb,
     parse_exif_datetime,
     parse_filename_timestamp,
+    parse_folder_date,
     register_heif_opener,
     to_rgb,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "needs_backdrop",
     "parse_exif_datetime",
     "parse_filename_timestamp",
+    "parse_folder_date",
     "register_heif_opener",
     "select_representatives",
     "sharpness",

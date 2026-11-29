@@ -7,12 +7,12 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from PIL import Image, ImageOps
 
-from photo_app.models import ExifMetadata
+from photo_app.models import DateSource, ExifMetadata
 
 _EXIF_IFD_TAG = 0x8769
 _GPS_IFD_TAG = 0x8825
@@ -39,6 +39,11 @@ _ISO_FILENAME_RE = re.compile(
 _COMPACT_FILENAME_RE = re.compile(
     r"^(?:(?:IMG|PXL|VID|MVIMG)_)?(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:\D|\d|$)"
 )
+# Folder-segment date patterns (parent directories only; bare YYYY/ stays undated).
+_FOLDER_YMD_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_](\d{2})[-_](\d{2})(?!\d)")
+_FOLDER_YM_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_](\d{2})(?![-_]\d)(?!\d)")
+_YEAR_SEG_RE = re.compile(r"^(?:19|20)\d{2}$")
+_TWO_DIGIT_SEG_RE = re.compile(r"^\d{2}$")
 
 _heif_registered: bool | None = None
 
@@ -102,6 +107,66 @@ def parse_filename_timestamp(name: str) -> datetime | None:
             return datetime(year + year_offset, month, day, hour, minute, second)
         except ValueError:
             return None
+    return None
+
+
+def parse_folder_date(path_hint: str) -> datetime | None:
+    """Inherit a date-only midnight ``datetime`` from date-shaped parent folder segments.
+
+    Precedence (most specific wins; deepest parent wins on ties):
+      1. Full date in a parent segment (``YYYY-MM-DD`` / ``YYYY_MM_DD``, e.g.
+         ``2024/2024-06-21 Family/``) or slash hierarchy (``YYYY/MM/DD``).
+      2. Year-month in a parent segment (``YYYY-MM`` / ``YYYY_MM``) or slash hierarchy
+         (``YYYY/MM``), resolved to day ``1`` of that month.
+    Bare year folders such as ``2024/Holiday/`` return ``None`` rather than guessing a month.
+    """
+    normalized = path_hint.replace("\\", "/")
+    parent_parts = [
+        part for part in PurePosixPath(normalized).parent.parts if part not in ("", ".", "/")
+    ]
+    if not parent_parts:
+        return None
+
+    # Tier 1: full YYYY-MM-DD / YYYY_MM_DD segment or YYYY/MM/DD hierarchy (deepest wins).
+    for idx in range(len(parent_parts) - 1, -1, -1):
+        seg = parent_parts[idx]
+        matches = list(_FOLDER_YMD_RE.finditer(seg))
+        for match in reversed(matches):
+            year, month, day = (int(group) for group in match.groups())
+            try:
+                return datetime(year, month, day)
+            except ValueError:
+                continue
+        if idx >= 2:
+            y_seg, m_seg, d_seg = parent_parts[idx - 2], parent_parts[idx - 1], seg
+            if (
+                _YEAR_SEG_RE.match(y_seg)
+                and _TWO_DIGIT_SEG_RE.match(m_seg)
+                and _TWO_DIGIT_SEG_RE.match(d_seg)
+            ):
+                try:
+                    return datetime(int(y_seg), int(m_seg), int(d_seg))
+                except ValueError:
+                    pass
+
+    # Tier 2: month-level YYYY-MM / YYYY_MM segment or YYYY/MM hierarchy -> day 1 (deepest wins).
+    for idx in range(len(parent_parts) - 1, -1, -1):
+        seg = parent_parts[idx]
+        matches = list(_FOLDER_YM_RE.finditer(seg))
+        for match in reversed(matches):
+            year, month = (int(group) for group in match.groups())
+            try:
+                return datetime(year, month, 1)
+            except ValueError:
+                continue
+        if idx >= 1:
+            y_seg, m_seg = parent_parts[idx - 1], seg
+            if _YEAR_SEG_RE.match(y_seg) and _TWO_DIGIT_SEG_RE.match(m_seg):
+                try:
+                    return datetime(int(y_seg), int(m_seg), 1)
+                except ValueError:
+                    pass
+
     return None
 
 
@@ -170,6 +235,7 @@ def _extract_fields_from_exif(
     height: int | None,
 ) -> ExifMetadata:
     captured_at: datetime | None = None
+    date_source: DateSource | None = None
     orientation: int | None = None
     camera_make: str | None = None
     camera_model: str | None = None
@@ -184,6 +250,8 @@ def _extract_fields_from_exif(
         captured_at = parse_exif_datetime(exif_ifd.get(_EXIF_DATETIME_ORIGINAL_TAG))
         if captured_at is None:
             captured_at = parse_exif_datetime(exif.get(_EXIF_DATETIME_TAG))
+        if captured_at is not None:
+            date_source = "exif"
 
         raw_orientation = exif.get(_EXIF_ORIENTATION_TAG)
         if isinstance(raw_orientation, int) and not isinstance(raw_orientation, bool):
@@ -210,9 +278,17 @@ def _extract_fields_from_exif(
 
     if captured_at is None:
         captured_at = parse_filename_timestamp(name_hint)
+        if captured_at is not None:
+            date_source = "filename"
+
+    if captured_at is None:
+        captured_at = parse_folder_date(name_hint)
+        if captured_at is not None:
+            date_source = "folder"
 
     return ExifMetadata(
         captured_at=captured_at,
+        date_source=date_source,
         width=width,
         height=height,
         orientation=orientation,
@@ -288,12 +364,14 @@ def extract_exif_and_image(
 def extract_exif(path: Path, *, name_hint: str | None = None) -> ExifMetadata:
     """Extract capture metadata and upright dimensions from ``path``.
 
-    Resolution order for ``captured_at``:
-      1. Exif Sub-IFD ``0x8769`` ``DateTimeOriginal`` (36867)
-      2. IFD0 ``DateTime`` (306)
-      3. Phone/cache filename timestamp (never file or WebDAV ``mtime``)
+    Resolution order for ``captured_at`` (recorded in ``date_source``):
+      1. Exif Sub-IFD ``0x8769`` ``DateTimeOriginal`` (36867) -> ``"exif"``
+      2. IFD0 ``DateTime`` (306) -> ``"exif"``
+      3. Phone/cache filename timestamp -> ``"filename"``
+      4. Date-shaped parent folder in ``name_hint`` (``YYYY-MM-DD``/``YYYY/MM/DD``, then
+         ``YYYY-MM``/``YYYY/MM`` -> day 1; bare ``YYYY/`` stays undated) -> ``"folder"``
 
-    Never raises on corrupt, EXIF-less, or missing files.
+    File or WebDAV ``mtime`` is never used. Never raises on corrupt, EXIF-less, or missing files.
     """
     hint = name_hint if name_hint is not None else path.name
     register_heif_opener()

@@ -11,6 +11,7 @@ from typing import Literal
 RejectReason = Literal["too_small", "aspect", "screenshot"]
 AdmissionStatus = Literal["admitted", "rejected", "error"]
 UserOverride = Literal["favorite", "exclude"]
+DateSource = Literal["exif", "filename", "folder"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,9 +42,10 @@ class Photo:
 
 @dataclass(frozen=True, slots=True)
 class ExifMetadata:
-    """Stage 1 capture metadata and upright dimensions extracted from EXIF/filename."""
+    """Stage 1 capture metadata and upright dimensions extracted from EXIF/filename/folder."""
 
     captured_at: datetime | None = None
+    date_source: DateSource | None = None
     width: int | None = None
     height: int | None = None
     orientation: int | None = None
