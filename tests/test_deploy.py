@@ -229,6 +229,146 @@ def test_wrapper_autodetects_rootless_docker_socket_and_uses_separate_logs_dir(
     assert not (compose_dir / "data").exists()
 
 
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX bash wrapper targets Linux dockerpi host")
+def test_wrapper_writes_retained_timestamped_logs_symlink_and_jsonl_index(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    log_dir = tmp_path / "review-logs"
+    stub_ok = _write_stub_docker(
+        tmp_path / "fake-docker-ok",
+        (
+            "echo \"2026-11-29T03:15:01Z [WARNING] PROPFIND 'Locked' returned HTTP 403; "
+            'skipping subtree" >&2\n'
+            'echo "Published 215 slide(s) to hermes@192.168.178.56:~/.local/share/kitchen-display/'
+            "photos (rendered=12, reused=203, pruned=4, semantic_filters=off, "
+            'skipped_collections=1)"\n'
+            "exit 0\n"
+        ),
+    )
+    stub_fail = _write_stub_docker(
+        tmp_path / "fake-docker-fail",
+        "echo 'Error: publish failed: Refusing to publish 0 slide(s) \"quoted\"' >&2\nexit 1\n",
+    )
+
+    base_env = os.environ.copy()
+    base_env.update(
+        {
+            "PHOTO_APP_COMPOSE_DIR": str(REPO_ROOT),
+            "PHOTO_APP_LOG_DIR": str(log_dir),
+        }
+    )
+
+    r1 = subprocess.run(
+        [str(WRAPPER_SCRIPT)],
+        env={**base_env, "PHOTO_APP_DOCKER_BIN": str(stub_ok)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r1.returncode == 0
+    assert r1.stdout == ""
+    assert r1.stderr == ""
+
+    r2 = subprocess.run(
+        [str(WRAPPER_SCRIPT)],
+        env={**base_env, "PHOTO_APP_DOCKER_BIN": str(stub_fail)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r2.returncode == 1
+    assert r2.stdout == ""
+    assert "[ERROR]" in r2.stderr
+
+    log_files = sorted(log_dir.glob("publish-*.log"))
+    assert len(log_files) == 2
+    assert all(os.access(p, os.R_OK) for p in log_files)
+
+    last_link = log_dir / "last-run.log"
+    assert last_link.is_symlink()
+    target_str = os.readlink(last_link)
+    assert not target_str.startswith("/")
+    assert target_str == log_files[-1].name
+    assert 'Refusing to publish 0 slide(s) "quoted"' in last_link.read_text(encoding="utf-8")
+
+    index_path = log_dir / "runs.jsonl"
+    assert index_path.is_file()
+    records = [
+        json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert len(records) == 2
+
+    rec1, rec2 = records
+    assert rec1["exit_code"] == 0
+    assert isinstance(rec1["duration_ms"], int) and rec1["duration_ms"] >= 0
+    assert rec1["log_file"] == log_files[0].name
+    assert rec1["slides"] == 215
+    assert rec1["rendered"] == 12
+    assert rec1["reused"] == 203
+    assert rec1["pruned"] == 4
+    assert rec1["skipped_collections"] == 1
+    assert rec1["semantic_filters"] == "off"
+    assert rec1["error"] is None
+
+    assert rec2["exit_code"] == 1
+    assert rec2["log_file"] == log_files[1].name
+    assert rec2["slides"] is None
+    assert rec2["error"] is not None
+    assert 'Refusing to publish 0 slide(s) "quoted"' in rec2["error"]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX bash wrapper targets Linux dockerpi host")
+def test_wrapper_prunes_old_logs_beyond_keep_count_and_preserves_other_files(
+    tmp_path: Path,
+) -> None:
+    log_dir = tmp_path / "review-logs"
+    log_dir.mkdir()
+    for name in (
+        "publish-2026-01-01T031500Z.log",
+        "publish-2026-01-02T031500Z.log",
+        "publish-2026-01-03T031500Z.log",
+    ):
+        (log_dir / name).write_text(f"old {name}\n", encoding="utf-8")
+    unrelated = log_dir / "notes.txt"
+    unrelated.write_text("keep me\n", encoding="utf-8")
+
+    stub = _write_stub_docker(
+        tmp_path / "fake-docker",
+        (
+            'echo "Published 50 slide(s) to dest '
+            '(rendered=1, reused=49, pruned=0, semantic_filters=on)"\nexit 0\n'
+        ),
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "PHOTO_APP_DOCKER_BIN": str(stub),
+            "PHOTO_APP_COMPOSE_DIR": str(REPO_ROOT),
+            "PHOTO_APP_LOG_DIR": str(log_dir),
+            "PHOTO_APP_LOG_KEEP_COUNT": "2",
+        }
+    )
+
+    for _ in range(2):
+        res = subprocess.run(
+            [str(WRAPPER_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0
+
+    surviving = sorted(log_dir.glob("publish-*.log"))
+    assert len(surviving) == 2
+    assert not any(p.name.startswith("publish-2026-01-0") for p in surviving)
+    assert (log_dir / "last-run.log").resolve() == surviving[-1].resolve()
+    assert unrelated.read_text(encoding="utf-8") == "keep me\n"
+    assert (log_dir / "runs.jsonl").is_file()
+
+
 def test_systemd_units_schedule_0315_london_with_random_delay() -> None:
     assert SYSTEMD_SERVICE.is_file()
     assert SYSTEMD_TIMER.is_file()
