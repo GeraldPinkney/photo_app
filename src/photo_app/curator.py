@@ -349,12 +349,12 @@ def _passes_similarity_gate(
     right: CuratorCandidate,
     *,
     min_similarity: float,
+    require_embeddings: bool = False,
 ) -> bool:
-    if left.embedding is not None and right.embedding is not None:
-        sim = _cosine_similarity(left.embedding, right.embedding)
-        if sim is None or sim < min_similarity:
-            return False
-    return True
+    if left.embedding is None or right.embedding is None:
+        return not require_embeddings
+    sim = _cosine_similarity(left.embedding, right.embedding)
+    return sim is not None and sim >= min_similarity
 
 
 def _can_pair(
@@ -395,7 +395,11 @@ def _can_pair_cross_year(
     *,
     config: CurationConfig,
 ) -> bool:
-    """Return True when two portraits from different years share broadly the same location."""
+    """Return True when two portraits from different years share a location and visual similarity.
+
+    Unlike same-moment pairs, cross-year candidates have no shared capture window, so both
+    portraits must carry embeddings meeting ``config.pair_min_similarity``.
+    """
     if right.aspect >= 1.0:
         return False
     if abs(left.aspect - right.aspect) > config.pair_aspect_tolerance:
@@ -406,7 +410,12 @@ def _can_pair_cross_year(
         return False
     if _same_broad_location(left, right, radius_km=config.location_cluster_radius_km) is not True:
         return False
-    return _passes_similarity_gate(left, right, min_similarity=config.pair_min_similarity)
+    return _passes_similarity_gate(
+        left,
+        right,
+        min_similarity=config.pair_min_similarity,
+        require_embeddings=True,
+    )
 
 
 def _build_slides(
@@ -487,7 +496,7 @@ def _build_slides(
             if idx in used:
                 continue
             cand = ordered[idx]
-            if cand.captured_at is None:
+            if cand.captured_at is None or cand.embedding is None:
                 continue
             best_partner: int | None = None
             best_rank: tuple[int, float, str] | None = None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -24,10 +25,12 @@ from photo_app.analyzers.quality import analyze_quality
 from photo_app.catalog import CatalogEntry, PhotoCache, PhotoCatalog, cache_name
 from photo_app.classifiers.base import Classifier
 from photo_app.curator import (
+    DEFAULT_LOCATION_CLUSTER_RADIUS_KM,
     CurationConfig,
     CuratorCandidate,
     Selection,
     day_order,
+    haversine_km,
     select_slides,
 )
 from photo_app.models import Photo, PhotoAnalysis
@@ -540,20 +543,53 @@ def _slide_semantic_fields(
     return extras
 
 
+def _valid_entry_coords(entry: CatalogEntry) -> tuple[float, float] | None:
+    lat = entry.latitude
+    lon = entry.longitude
+    if lat is None or lon is None:
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    return (lat, lon)
+
+
 def _slide_location(
     names: Sequence[str],
     entries: Mapping[str, CatalogEntry],
+    *,
+    near_radius_km: float = DEFAULT_LOCATION_CLUSTER_RADIUS_KM,
 ) -> str | None:
-    seen: list[str] = []
+    seen_labels: list[str] = []
+    seen_keys: set[str] = set()
+    seen_coords: list[tuple[float, float] | None] = []
     for rel_path in names:
         entry = entries.get(rel_path)
-        if entry is not None and entry.location:
-            cleaned = entry.location.strip()
-            if cleaned and cleaned not in seen:
-                seen.append(cleaned)
-    if not seen:
+        if entry is None or not entry.location:
+            continue
+        cleaned = entry.location.strip()
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded in seen_keys:
+            continue
+        seen_keys.add(folded)
+        seen_labels.append(cleaned)
+        seen_coords.append(_valid_entry_coords(entry))
+    if not seen_labels:
         return None
-    return " \u00b7 ".join(seen)
+    if len(seen_labels) == 1:
+        return seen_labels[0]
+    if near_radius_km > 0.0 and all(coords is not None for coords in seen_coords):
+        resolved_coords = [coords for coords in seen_coords if coords is not None]
+        if all(
+            haversine_km(lat1, lon1, lat2, lon2) <= near_radius_km
+            for idx, (lat1, lon1) in enumerate(resolved_coords)
+            for lat2, lon2 in resolved_coords[idx + 1 :]
+        ):
+            return seen_labels[0]
+    return " \u00b7 ".join(seen_labels)
 
 
 def _slide_secondary_date(
