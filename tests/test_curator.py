@@ -773,7 +773,7 @@ def test_day_order_groups_same_location_slides_into_bounded_chronological_runs()
 
 def test_select_slides_cross_year_and_nearby_time_location_pairing_respects_ceilings() -> None:
     today = date(2026, 6, 20)
-    # 1. Cross-year same-location portraits pair chronologically (2022 -> 2026)
+    # 1. Cross-year same-location portraits with similar embeddings pair (2022 -> 2026)
     cross_year = [
         _cand(
             "Trips/st_ives_2026.jpg",
@@ -781,6 +781,7 @@ def test_select_slides_cross_year_and_nearby_time_location_pairing_respects_ceil
             height=1600,
             captured_at=datetime(2026, 5, 18, 15, 0),
             dhash=0x0000000000000001,
+            embedding=(0.98, 0.199, 0.0),
             latitude=50.2125,
             longitude=-5.4800,
             location="St Ives, United Kingdom",
@@ -791,6 +792,7 @@ def test_select_slides_cross_year_and_nearby_time_location_pairing_respects_ceil
             height=1600,
             captured_at=datetime(2022, 5, 15, 14, 0),
             dhash=0xFFFFFFFFFFFFFFFF,
+            embedding=(0.9, 0.4359, 0.0),
             latitude=50.1975,
             longitude=-5.4650,
             location="St Ives, United Kingdom",
@@ -802,6 +804,7 @@ def test_select_slides_cross_year_and_nearby_time_location_pairing_respects_ceil
             height=1600,
             captured_at=datetime(2024, 5, 16, 12, 0),
             dhash=0x0F0F0F0F0F0F0F0F,
+            embedding=(0.95, 0.3122, 0.0),
             latitude=55.9533,
             longitude=-3.1883,
             location="Edinburgh, United Kingdom",
@@ -961,6 +964,66 @@ def test_select_slides_cross_year_and_nearby_time_location_pairing_respects_ceil
     assert day_order(sel_plain, seed=today, location_run_max_len=1) == day_order(
         sel_plain, seed=today, location_run_max_len=3
     )
+
+
+def test_cross_year_pairing_requires_visual_similarity_embeddings() -> None:
+    today = date(2026, 11, 30)
+
+    def _pair_candidates(
+        emb_2025: tuple[float, ...] | None,
+        emb_2026: tuple[float, ...] | None,
+    ) -> list[CuratorCandidate]:
+        return [
+            _cand(
+                "2025/09/sunset.jpg",
+                width=1200,
+                height=1600,
+                captured_at=datetime(2025, 9, 30, 6, 56, 46),
+                dhash=0x0000000000000001,
+                embedding=emb_2025,
+                latitude=51.4337,
+                longitude=-0.9228,
+                location="Earley, United Kingdom",
+            ),
+            _cand(
+                "2026/11/kitchen.jpg",
+                width=1200,
+                height=1600,
+                captured_at=datetime(2026, 11, 21, 19, 46, 30),
+                dhash=0xFFFFFFFFFFFFFFFF,
+                embedding=emb_2026,
+                latitude=51.4543,
+                longitude=-0.9781,
+                location="Reading, United Kingdom",
+            ),
+        ]
+
+    # 1. Both embeddings absent -> do NOT pair cross-year (remain separate backdrops)
+    sel_none = select_slides(_pair_candidates(None, None), today=today)
+    assert len(sel_none.slides) == 2
+    assert all(s.kind == "backdrop" for s in sel_none.slides)
+
+    # 2. Only one side has an embedding -> do NOT pair cross-year
+    sel_one_sided = select_slides(_pair_candidates((1.0, 0.0, 0.0), None), today=today)
+    assert len(sel_one_sided.slides) == 2
+    assert all(s.kind == "backdrop" for s in sel_one_sided.slides)
+
+    # 3. Both have embeddings, but cosine similarity < pair_min_similarity -> do NOT pair
+    sel_dissimilar = select_slides(
+        _pair_candidates((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        today=today,
+    )
+    assert len(sel_dissimilar.slides) == 2
+    assert all(s.kind == "backdrop" for s in sel_dissimilar.slides)
+
+    # 4. Both have embeddings with cosine similarity >= pair_min_similarity -> pair chronologically
+    sel_similar = select_slides(
+        _pair_candidates((0.9, 0.4359, 0.0), (0.98, 0.199, 0.0)),
+        today=today,
+    )
+    assert len(sel_similar.slides) == 1
+    assert sel_similar.slides[0].kind == "pair"
+    assert sel_similar.slides[0].names == ("2025/09/sunset.jpg", "2026/11/kitchen.jpg")
 
 
 def test_curator_and_renderer_have_no_cli_or_ml_imports() -> None:

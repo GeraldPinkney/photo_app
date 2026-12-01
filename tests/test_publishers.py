@@ -1081,7 +1081,7 @@ def test_publish_local_pair_location_and_missing_geo_dependency_fallback(
         validate_schema2_manifest(res.manifest)
 
 
-def test_sync_and_publish_pairs_cross_year_same_location_portraits_and_preserves_schema2(
+def test_sync_and_publish_skips_cross_year_pairs_without_embeddings_and_preserves_schema2(
     tmp_path: Path,
 ) -> None:
     import io
@@ -1152,13 +1152,169 @@ def test_sync_and_publish_pairs_cross_year_same_location_portraits_and_preserves
             display_config=cfg,
             location_resolver=_FixedResolver(),
         )
-        assert len(res.manifest["items"]) == 1
-        item = res.manifest["items"][0]
-        assert item["kind"] == "pair"
-        # Chronological left-to-right ordering: 2022 ("then") -> 2026 ("now")
-        assert item["sources"] == ["Archive/st_ives_2022.jpg", "Trips/st_ives_2026.jpg"]
-        assert item["date"] == "2022-05-15"
-        assert item["location"] == "St Ives, United Kingdom"
+        # Without persisted visual embeddings, cross-year portraits stay separate backdrops
+        assert len(res.manifest["items"]) == 2
+        assert all(item["kind"] == "backdrop" for item in res.manifest["items"])
+        assert {item["sources"][0] for item in res.manifest["items"]} == {
+            "Archive/st_ives_2022.jpg",
+            "Trips/st_ives_2026.jpg",
+        }
+        assert all(item["location"] == "St Ives, United Kingdom" for item in res.manifest["items"])
+        validate_schema2_manifest(res.manifest)
+
+
+def test_publish_local_cross_year_pair_and_near_duplicate_location_collapse(
+    tmp_path: Path,
+) -> None:
+    from photo_app.catalog import CatalogEntry
+    from photo_app.curator import Selection, Slide
+
+    db_path = tmp_path / "state" / "catalog.db"
+    output_dir = tmp_path / "published"
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+
+    def _make_portrait(path: Path, color: tuple[int, int, int]) -> None:
+        img = Image.new("RGB", (900, 1200), color)
+        try:
+            img.save(path, format="JPEG", quality=90)
+        finally:
+            img.close()
+
+    specs: list[tuple[str, datetime, float | None, float | None, str, tuple[int, int, int]]] = [
+        # Nearby suburbs ~4.5 km apart: Calcot & Reading -> should collapse to primary place name
+        (
+            "2025/09/calcot.jpg",
+            datetime(2025, 9, 30, 10, 0),
+            51.4465,
+            -1.0419,
+            "Calcot, United Kingdom",
+            (60, 120, 180),
+        ),
+        (
+            "2026/09/reading.jpg",
+            datetime(2026, 9, 28, 10, 0),
+            51.4543,
+            -0.9781,
+            "Reading, United Kingdom",
+            (180, 120, 60),
+        ),
+        # Distant cities ~38 km apart: Reading & Oxford -> should keep both place names
+        (
+            "2026/05/oxford.jpg",
+            datetime(2026, 5, 10, 12, 0),
+            51.7520,
+            -1.2577,
+            "Oxford, United Kingdom",
+            (100, 160, 100),
+        ),
+        # Case-only difference with no GPS -> should collapse to first casing
+        (
+            "2026/06/lower_reading.jpg",
+            datetime(2026, 6, 1, 12, 0),
+            None,
+            None,
+            "reading, united kingdom",
+            (120, 100, 160),
+        ),
+        (
+            "2026/06/title_reading.jpg",
+            datetime(2026, 6, 1, 12, 10),
+            None,
+            None,
+            "Reading, United Kingdom",
+            (140, 110, 170),
+        ),
+    ]
+
+    with PhotoCatalog(db_path) as catalog:
+        entries: dict[str, CatalogEntry] = {}
+        for rel_path, captured_at, lat, lon, loc, color in specs:
+            src_img = tmp_path / Path(rel_path).name
+            _make_portrait(src_img, color)
+            photo = Photo(
+                path=src_img,
+                rel_path=rel_path,
+                fingerprint=PhotoFingerprint(size=src_img.stat().st_size, mtime=1700000000.0),
+            )
+            cached = catalog.ensure_cached(photo)
+            analysis = PhotoAnalysis(
+                photo=Photo(path=cached, rel_path=rel_path, fingerprint=photo.fingerprint),
+                exif=ExifMetadata(
+                    captured_at=captured_at,
+                    width=900,
+                    height=1200,
+                    latitude=lat,
+                    longitude=lon,
+                ),
+                quality=QualityReport(width=900, height=1200, luma=120.0, sharpness=300.0),
+                dhash=0x1234,
+            )
+            entries[rel_path] = catalog.checkpoint_analysis(
+                analysis,
+                local_cache_name=cached.name,
+                location=loc,
+            )
+
+        candidates = [
+            cand
+            for entry in entries.values()
+            if (cand := CuratorCandidate.from_catalog_entry(entry)) is not None
+        ]
+        nearby_cross_year_pair = Slide(
+            key="2025/09/calcot.jpg|2026/09/reading.jpg",
+            kind="pair",
+            names=("2025/09/calcot.jpg", "2026/09/reading.jpg"),
+            captured_at=datetime(2025, 9, 30, 10, 0),
+            score=1.0,
+            cluster=-1,
+        )
+        distant_pair = Slide(
+            key="2026/09/reading.jpg|2026/05/oxford.jpg",
+            kind="pair",
+            names=("2026/09/reading.jpg", "2026/05/oxford.jpg"),
+            captured_at=datetime(2026, 5, 10, 12, 0),
+            score=0.9,
+            cluster=-1,
+        )
+        case_dup_pair = Slide(
+            key="2026/06/title_reading.jpg|2026/06/lower_reading.jpg",
+            kind="pair",
+            names=("2026/06/title_reading.jpg", "2026/06/lower_reading.jpg"),
+            captured_at=datetime(2026, 6, 1, 12, 0),
+            score=0.8,
+            cluster=-1,
+        )
+        selection = Selection(
+            slides=(nearby_cross_year_pair, distant_pair, case_dup_pair),
+            rejected={},
+            days_covered=3,
+            days_total=3,
+        )
+        res = publish_local(
+            output_dir=output_dir,
+            cache=catalog.cache,
+            entries=entries,
+            candidates=candidates,
+            selection=selection,
+            order=(nearby_cross_year_pair.key, distant_pair.key, case_dup_pair.key),
+            origin="local-test",
+            display_config=cfg,
+        )
+        items = res.manifest["items"]
+        assert len(items) == 3
+
+        # 1. Cross-year pair preserves schema-2 sources/date and collapses nearby place names
+        assert items[0]["kind"] == "pair"
+        assert items[0]["sources"] == ["2025/09/calcot.jpg", "2026/09/reading.jpg"]
+        assert items[0]["date"] == "2025-09-30"
+        assert items[0]["location"] == "Calcot, United Kingdom"
+
+        # 2. Distant places (> 15 km) keep both place names joined with middot
+        assert items[1]["location"] == "Reading, United Kingdom \u00b7 Oxford, United Kingdom"
+
+        # 3. Case-only duplicates collapse to first casing
+        assert items[2]["location"] == "Reading, United Kingdom"
+
         validate_schema2_manifest(res.manifest)
 
 
