@@ -70,12 +70,16 @@ class AdmissionConfig:
     screenshot_aspect_tolerance: float = 0.01
 
 
+DEFAULT_DEDUP_MAX_HAMMING = 8
+DEFAULT_DEDUP_MAX_GAP_SECONDS = 90.0
+
+
 @dataclass(frozen=True, slots=True)
 class DeduplicationConfig:
     """Configurable thresholds for burst and near-duplicate clustering."""
 
-    max_hamming: int = 8
-    max_gap_seconds: float = 90.0
+    max_hamming: int = DEFAULT_DEDUP_MAX_HAMMING
+    max_gap_seconds: float = DEFAULT_DEDUP_MAX_GAP_SECONDS
 
 
 @dataclass(frozen=True, slots=True)

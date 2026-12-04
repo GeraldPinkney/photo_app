@@ -846,3 +846,134 @@ def test_cli_analyze_fails_fast_when_semantic_filters_lack_classifier_and_allows
     assert rc_ok == 0
     assert err_ok.getvalue() == ""
     assert "beach.jpg" in out_ok.getvalue()
+
+
+def test_cli_calibrate_dedup_photos_dir_and_catalog_db_and_errors(tmp_path: Path) -> None:
+    import json
+    from datetime import datetime
+
+    from photo_app.analyzers.dedup import dhash
+    from photo_app.catalog import PhotoCatalog
+    from photo_app.models import ExifMetadata, Photo, PhotoAnalysis, PhotoFingerprint, QualityReport
+
+    def _make_exif_jpg(
+        path: Path, dt_str: str, base_color: tuple[int, int, int], step: int
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (1600, 1200), base_color)
+        draw = ImageDraw.Draw(img)
+        for x in range(0, 1600, step):
+            draw.line([(x, 0), (x, 1200)], fill=(220, 200, 180), width=8)
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[36867] = dt_str
+        try:
+            img.save(path, format="JPEG", quality=90, exif=exif)
+        finally:
+            img.close()
+
+    photos_dir = tmp_path / "lib"
+    _make_exif_jpg(photos_dir / "2026" / "a1.jpg", "2026:11:28 19:00:00", (50, 100, 150), 40)
+    _make_exif_jpg(photos_dir / "2026" / "a2.jpg", "2026:11:28 19:02:00", (50, 100, 150), 40)
+    _make_exif_jpg(photos_dir / "2026" / "b1.jpg", "2026:12:01 10:00:00", (200, 50, 50), 17)
+
+    sheets_dir = tmp_path / "sheets"
+    json_out = tmp_path / "report.json"
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [
+            "calibrate-dedup",
+            "--photos-dir",
+            str(photos_dir),
+            "--hamming",
+            "8,12",
+            "--gaps",
+            "90,180",
+            "--today",
+            "2026-12-04",
+            "--baseline",
+            "8:90",
+            "--compare",
+            "12:180",
+            "--show-marginal",
+            "--contact-sheets",
+            str(sheets_dir),
+            "--json-out",
+            str(json_out),
+        ],
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0
+    assert err.getvalue() == ""
+    text = out.getvalue()
+    assert "max_hamming" in text or "Hamming" in text
+    assert "2026/a1.jpg" in text
+    assert "2026/a2.jpg" in text
+    assert len(list(sheets_dir.glob("*.jpg"))) == 1
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert len(payload["sweep"]) == 4
+    assert len(payload["marginal_clusters"]) == 1
+
+    # Catalog-DB mode works headless without scanning photos_dir
+    db_path = tmp_path / "state" / "catalog.db"
+    with PhotoCatalog(db_path) as catalog:
+        for rel, dt_obj, h_val in [
+            ("2026/a1.jpg", datetime(2026, 11, 28, 19, 0, 0), 0x0000000000000000),
+            ("2026/a2.jpg", datetime(2026, 11, 28, 19, 2, 0), 0x0000000000000001),
+        ]:
+            src = photos_dir / rel
+            photo = Photo(
+                path=src,
+                rel_path=rel,
+                fingerprint=PhotoFingerprint(size=src.stat().st_size, mtime=1700000000.0),
+            )
+            cached = catalog.ensure_cached(photo)
+            with Image.open(cached) as opened:
+                _ = dhash(opened)
+            analysis = PhotoAnalysis(
+                photo=Photo(path=cached, rel_path=rel, fingerprint=photo.fingerprint),
+                exif=ExifMetadata(captured_at=dt_obj, width=1600, height=1200),
+                quality=QualityReport(width=1600, height=1200, luma=120.0, sharpness=300.0),
+                dhash=h_val,
+            )
+            catalog.checkpoint_analysis(analysis, local_cache_name=cached.name)
+
+    out_db = io.StringIO()
+    err_db = io.StringIO()
+    rc_db = run_cli(
+        [
+            "calibrate-dedup",
+            "--catalog-db",
+            str(db_path),
+            "--hamming",
+            "8",
+            "--gaps",
+            "90,180",
+            "--today",
+            "2026-12-04",
+        ],
+        stdout=out_db,
+        stderr=err_db,
+    )
+    assert rc_db == 0
+    assert err_db.getvalue() == ""
+    assert "90" in out_db.getvalue()
+    assert "180" in out_db.getvalue()
+
+    # Invalid setting format exits 2 with clear error message
+    out_bad = io.StringIO()
+    err_bad = io.StringIO()
+    rc_bad = run_cli(
+        [
+            "calibrate-dedup",
+            "--photos-dir",
+            str(photos_dir),
+            "--baseline",
+            "not-a-setting",
+        ],
+        stdout=out_bad,
+        stderr=err_bad,
+    )
+    assert rc_bad == 2
+    assert "baseline" in err_bad.getvalue().lower()

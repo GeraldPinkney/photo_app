@@ -15,9 +15,19 @@ from typing import Literal
 from photo_app.analyzers.dedup import BurstCandidate, cluster
 from photo_app.analyzers.quality import admission_reject, needs_backdrop, sharpness_weights
 from photo_app.catalog import CatalogEntry
-from photo_app.models import AdmissionConfig, DeduplicationConfig, UserOverride
+from photo_app.models import (
+    DEFAULT_DEDUP_MAX_GAP_SECONDS,
+    DEFAULT_DEDUP_MAX_HAMMING,
+    AdmissionConfig,
+    DeduplicationConfig,
+    UserOverride,
+)
 
 SlideKind = Literal["single", "pair", "backdrop"]
+
+# Burst deduplication defaults are defined in photo_app.models (leaf-only) and re-exported here
+# alongside the other curation constants so threshold decisions live in one place.
+__all_dedup_defaults__ = (DEFAULT_DEDUP_MAX_HAMMING, DEFAULT_DEDUP_MAX_GAP_SECONDS)
 
 DEFAULT_PAIR_ASPECT_TOLERANCE = 0.15
 DEFAULT_PAIR_MAX_GAP_SECONDS = 7200.0
