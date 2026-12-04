@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from datetime import date
 from pathlib import Path
 from typing import TextIO
 from urllib.parse import urlparse
@@ -23,6 +25,22 @@ from photo_app.classifiers.onnx_clip import (
     PromptEmbeddingStore,
     fetch_model_artifact,
     verify_sha256,
+)
+from photo_app.dedup_calibration import (
+    DEFAULT_BASELINE_SETTING,
+    DEFAULT_COMPARE_SETTING,
+    DEFAULT_SWEEP_GAP_SECONDS,
+    DEFAULT_SWEEP_HAMMING,
+    DedupSetting,
+    find_marginal_clusters,
+    format_marginal_clusters,
+    format_sweep_table,
+    load_candidates_from_catalog,
+    load_candidates_from_directory,
+    parse_dedup_setting,
+    render_contact_sheets,
+    report_to_dict,
+    sweep_dedup_settings,
 )
 from photo_app.models import ClassificationResult, PhotoAnalysis
 from photo_app.pipeline import PhotoPipeline
@@ -78,7 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="photo-app",
         description=(
             "Analyze and classify a local directory of photos. "
-            "Subcommands: 'photo-app models' and 'photo-app calibrate'."
+            "Subcommands: 'photo-app models', 'photo-app calibrate', "
+            "'photo-app calibrate-dedup', and 'photo-app publish'."
         ),
     )
     parser.add_argument(
@@ -495,6 +514,244 @@ def _run_calibrate_cli(
     return 0
 
 
+def build_calibrate_dedup_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for ``photo-app calibrate-dedup``."""
+    default_hamming = ",".join(str(v) for v in DEFAULT_SWEEP_HAMMING)
+    default_gaps = ",".join(str(int(v)) for v in DEFAULT_SWEEP_GAP_SECONDS)
+    default_base = DedupSetting(*DEFAULT_BASELINE_SETTING).format_short()
+    default_cmp = DedupSetting(*DEFAULT_COMPARE_SETTING).format_short()
+
+    parser = argparse.ArgumentParser(
+        prog="photo-app calibrate-dedup",
+        description=(
+            "Sweep burst-dedup (max_hamming, max_gap_seconds) settings against a photo catalog "
+            "or local photo directory and optionally render marginal-cluster contact sheets."
+        ),
+    )
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument(
+        "--catalog-db",
+        type=Path,
+        default=None,
+        help="Path to an existing SQLite catalog.db (read-only calibration, zero re-hashing).",
+    )
+    source_group.add_argument(
+        "--photos-dir",
+        type=Path,
+        default=None,
+        help="Path to a local photo directory to scan read-only with Stage 1 analyzers.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional normalized JPEG cache directory when using --catalog-db.",
+    )
+    parser.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Scan only the top-level directory when using --photos-dir.",
+    )
+    parser.add_argument(
+        "--hamming",
+        type=str,
+        default=default_hamming,
+        help=f"Comma-separated max_hamming values to sweep (default: {default_hamming}).",
+    )
+    parser.add_argument(
+        "--gaps",
+        type=str,
+        default=default_gaps,
+        help=f"Comma-separated max_gap_seconds values to sweep (default: {default_gaps}).",
+    )
+    parser.add_argument(
+        "--today",
+        type=str,
+        default=None,
+        help="Reference date (YYYY-MM-DD) for deterministic curation scoring (default: today).",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=str,
+        default=default_base,
+        help=f"Baseline HAMMING:GAP setting to mark and diff against (default: {default_base}).",
+    )
+    parser.add_argument(
+        "--compare",
+        type=str,
+        default=default_cmp,
+        help=(
+            f"Target HAMMING:GAP setting for marginal-cluster inspection (default: {default_cmp})."
+        ),
+    )
+    parser.add_argument(
+        "--show-marginal",
+        action="store_true",
+        help="Print marginal clusters newly merged between --baseline and --compare.",
+    )
+    parser.add_argument(
+        "--contact-sheets",
+        type=Path,
+        default=None,
+        help="Directory where marginal-cluster JPEG contact sheets should be rendered.",
+    )
+    parser.add_argument(
+        "--max-sheets",
+        type=int,
+        default=20,
+        help="Maximum number of marginal-cluster contact sheets to render (default: 20).",
+    )
+    parser.add_argument(
+        "--per-day-top",
+        type=int,
+        default=0,
+        help="Also print top N busiest days' post-dedup counts across swept settings.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional path to write full JSON sweep and marginal-cluster output.",
+    )
+    return parser
+
+
+def _parse_int_csv(raw: str, *, flag: str) -> list[int]:
+    values: list[int] = []
+    for piece in raw.split(","):
+        cleaned = piece.strip()
+        if not cleaned:
+            continue
+        val = int(cleaned)
+        if val < 0:
+            raise ValueError(f"{flag} values must be non-negative: {val}")
+        values.append(val)
+    if not values:
+        raise ValueError(f"{flag} must include at least one integer value")
+    return values
+
+
+def _parse_float_csv(raw: str, *, flag: str) -> list[float]:
+    values: list[float] = []
+    for piece in raw.split(","):
+        cleaned = piece.strip()
+        if not cleaned:
+            continue
+        val = float(cleaned)
+        if val < 0.0:
+            raise ValueError(f"{flag} values must be non-negative: {val}")
+        values.append(val)
+    if not values:
+        raise ValueError(f"{flag} must include at least one numeric value")
+    return values
+
+
+def _run_calibrate_dedup_cli(
+    argv: Sequence[str],
+    *,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    args = build_calibrate_dedup_parser().parse_args(list(argv))
+
+    try:
+        hamming_values = _parse_int_csv(args.hamming, flag="--hamming")
+        gap_values = _parse_float_csv(args.gaps, flag="--gaps")
+    except ValueError as exc:
+        err.write(f"Error: {exc}\n")
+        return 2
+
+    try:
+        baseline = parse_dedup_setting(args.baseline)
+    except ValueError as exc:
+        err.write(f"Error: invalid --baseline setting: {exc}\n")
+        return 2
+
+    try:
+        compare = parse_dedup_setting(args.compare)
+    except ValueError as exc:
+        err.write(f"Error: invalid --compare setting: {exc}\n")
+        return 2
+
+    try:
+        ref_today = date.fromisoformat(args.today) if args.today else date.today()
+    except ValueError as exc:
+        err.write(f"Error: invalid --today date {args.today!r}: {exc}\n")
+        return 2
+
+    if args.catalog_db is not None:
+        if not args.catalog_db.is_file():
+            err.write(f"Error: catalog database not found: {args.catalog_db}\n")
+            return 2
+        with PhotoCatalog(args.catalog_db, cache_dir=args.cache_dir) as catalog:
+            candidates, image_paths = load_candidates_from_catalog(catalog)
+    else:
+        assert args.photos_dir is not None
+        try:
+            candidates, image_paths = load_candidates_from_directory(
+                args.photos_dir,
+                recursive=not args.no_recursive,
+            )
+        except FileNotFoundError:
+            err.write(f"Error: directory not found: {args.photos_dir}\n")
+            return 2
+        except NotADirectoryError:
+            err.write(f"Error: path is not a directory: {args.photos_dir}\n")
+            return 2
+        except OSError as exc:
+            err.write(f"Error: unable to scan {args.photos_dir}: {exc}\n")
+            return 2
+
+    if not candidates:
+        out.write("No analyzable photos found for dedup calibration.\n")
+        return 0
+
+    settings = [
+        DedupSetting(max_hamming=h, max_gap_seconds=g) for h in hamming_values for g in gap_values
+    ]
+    rows = sweep_dedup_settings(candidates, settings, today=ref_today)
+    out.write(
+        format_sweep_table(rows, baseline=baseline, include_per_day_top=args.per_day_top) + "\n"
+    )
+
+    want_marginal = (
+        args.show_marginal or args.contact_sheets is not None or args.json_out is not None
+    )
+    marginal = (
+        find_marginal_clusters(candidates, baseline=baseline, target=compare)
+        if want_marginal
+        else []
+    )
+
+    if args.show_marginal:
+        out.write(
+            f"\nMarginal diff ({baseline.format_short()} -> {compare.format_short()}):\n"
+            + format_marginal_clusters(marginal, limit=args.max_sheets)
+            + "\n"
+        )
+
+    if args.contact_sheets is not None:
+        written = render_contact_sheets(
+            marginal,
+            image_paths,
+            args.contact_sheets,
+            max_sheets=args.max_sheets,
+        )
+        out.write(f"Rendered {len(written)} contact sheet(s) to {args.contact_sheets}\n")
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = report_to_dict(
+            rows,
+            baseline=baseline,
+            compare=compare,
+            marginal_clusters=marginal,
+        )
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    return 0
+
+
 def build_publish_parser() -> argparse.ArgumentParser:
     """Build the argument parser for ``photo-app publish``."""
     parser = argparse.ArgumentParser(
@@ -751,6 +1008,8 @@ def run_cli(
         return _run_models_cli(raw_argv[1:], out=out, err=err)
     if raw_argv and raw_argv[0] == "calibrate":
         return _run_calibrate_cli(raw_argv[1:], classifier=classifier, out=out, err=err)
+    if raw_argv and raw_argv[0] == "calibrate-dedup":
+        return _run_calibrate_dedup_cli(raw_argv[1:], out=out, err=err)
     if raw_argv and raw_argv[0] == "publish":
         return _run_publish_cli(raw_argv[1:], classifier=classifier, out=out, err=err)
 
