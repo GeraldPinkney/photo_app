@@ -44,8 +44,10 @@ Follow this end-to-end procedure when picking up a `photo_app` GitHub Issue.
    uv run mypy src tests
    uv run pytest
    ```
-2. Run a concrete **human-reviewable check** producing actual user-visible output demonstrating the change (for example, invoking the updated `photo-app` CLI command on synthetic data, capturing rendered manifest/log/error output, or showing the resulting diff for docs/config tasks).
-3. When relevant to the issue (e.g. scanner, analyzers, CLI, renderer) and a local gitignored `data/sample_photos/` folder exists, run a **read-only** smoke check against it to catch real-world filename, EXIF, or format quirks (never modify or commit files in `data/`).
+2. **Isolated Testability Proof:** Verify the change can be exercised locally in isolation (targeted `pytest` run on the changed module(s) with synthetic/fake fixtures and boundary checks) without deploying the entire app (mark `N/A` for docs/CI-only tasks).
+3. **Human-Reviewable Check (Example Outputs):** Run a concrete command producing actual user-visible output demonstrating the change (for example, invoking the updated `photo-app` CLI command on synthetic data, capturing rendered manifest/log/contact-sheet output, or showing the resulting diff for docs/config tasks).
+4. When relevant to the issue (e.g. scanner, analyzers, CLI, renderer) and a local gitignored `data/sample_photos/` folder exists, run a **read-only** smoke check against it to catch real-world filename, EXIF, or format quirks (never modify or commit files in `data/`).
+5. **Deploy & End-to-End Verification Steps:** Prepare exact commands to deploy/update the full app (e.g., `dockerpi` `git pull` + `docker compose pull`/`build` + `run --rm`) and verify the change live (or mark `N/A` for docs/CI-only tasks).
 
 ## 5. Local Commit & Handoff
 1. Confirm `git status` contains only files scoped to `#<N>`.
@@ -53,9 +55,11 @@ Follow this end-to-end procedure when picking up a `photo_app` GitHub Issue.
    ```powershell
    git commit -m "<type>: <concise summary>" -m "Closes #<N>"
    ```
-3. Provide a concise handoff including:
+3. Provide a concise handoff **inline in the response** (even if a separate walkthrough artifact is also written) including:
    - Changes mapped to each Acceptance Criterion and automated verification outputs.
-   - **Human-Reviewable Check:** the exact command run and its actual user-visible output so the user can inspect behavior directly.
+   - **Isolated Testability Proof:** exact isolated test command(s) proving the change is testable without deploying the full app (or `N/A` for docs/CI-only tasks).
+   - **Human-Reviewable Check (Example Outputs):** the exact command run and its actual user-visible output so the user can inspect behavior directly.
+   - **Deploy & End-to-End Verification Steps:** exact steps to deploy and observe the change end-to-end (or `N/A` for docs/CI-only tasks).
    - **Plan vs. Execution Delta:** any difference between the approved plan and what was actually implemented/discovered (or explicitly `None — implemented as planned`).
    - Any follow-up issues logged.
 4. **Stop before pushing, opening a PR, merging, or closing the issue** until the user approves (then use `github-tracking` Step 4).
