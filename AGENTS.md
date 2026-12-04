@@ -49,8 +49,10 @@ Before considering a code change complete:
 1. Run `uv run ruff check .`, `uv run ruff format --check .`, and `uv run mypy src tests` with zero errors.
 2. Run `uv run pytest` and confirm all tests pass.
 3. Keep changes scoped to the active issue and commit them locally on the issue branch so the git working tree is clean and reviewable.
-4. Provide a brief handoff containing:
+4. Provide a brief handoff **inline in the response** (not buried solely inside a separate walkthrough/artifact) containing:
    - Changes mapped to each acceptance criterion and automated verification results.
-   - A **Human-Reviewable Check** showing a concrete command and actual user-visible output (e.g., CLI/log/manifest/rendered output or diff) demonstrating the new behavior directly, not just test pass counts.
+   - **Isolated Testability Proof:** concrete command(s) proving the change is isolatable and testable locally (targeted `pytest` tests with synthetic/fake fixtures, module-boundary checks) without deploying the entire app (or `N/A` for docs/CI-only tasks).
+   - **Human-Reviewable Check (Example Outputs):** a concrete command and actual user-visible output (e.g., CLI table, log, manifest, rendered image/contact sheet, or diff) demonstrating the new behavior directly, not just test pass counts.
+   - **Deploy & End-to-End Verification Steps:** exact commands to deploy/update the full app (e.g., on `dockerpi` via `git pull` + `docker compose pull`/`build` + `run --rm`) and observe the change end-to-end (or explicit `N/A` when no runtime/deploy behavior changes).
    - A **Plan vs. Execution Delta** explicitly highlighting any deviation, unexpected catch, or scope adjustment relative to the approved plan (or stating `None — implemented as planned`).
    - Any follow-up issues logged.
