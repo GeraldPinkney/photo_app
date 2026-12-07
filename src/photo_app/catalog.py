@@ -899,7 +899,11 @@ class PhotoCatalog:
         *,
         shown_at: datetime | None = None,
     ) -> CatalogEntry:
-        """Increment ``show_count`` and update ``last_shown_at`` for a displayed photo."""
+        """Increment ``show_count`` and update ``last_shown_at`` for a published photo.
+
+        Note: called at publish time as a proxy for display; this records deck
+        publication rather than verified on-screen viewing on the kiosk.
+        """
         display_ts = shown_at if shown_at is not None else datetime.now(UTC)
         now_iso = datetime.now(UTC).isoformat()
         with self._conn:
