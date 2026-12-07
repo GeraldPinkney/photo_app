@@ -85,18 +85,19 @@ Additive vs breaking:
 2. **Breaking manifest or naming change** — always `photo_app` issue first, consumer second:
    1. open the issue in `photo_app` describing the new contract;
    2. update `kitchen-display/tests/fixtures/photo_manifest.json` and `kiosk/photo.html` in that repo;
-   3. re-run `photo_app`'s *kitchen-display Schema-2 Contract* workflow (`.github/workflows/kitchen-display-contract.yml`),
-      which validates a live `photo_app` manifest against `kitchen-display`'s fixture and `photo.html`;
+   3. bump `KD_CONTRACT_REF` in `.github/workflows/kitchen-display-contract.yml` to the new `kitchen-display` commit SHA, run the *kitchen-display Schema-2 Contract* workflow (`contract-check`), and verify it passes against the pinned fixture and `photo.html`;
    4. only then land the producer change.
 3. **Schedule, alerting, rendering, curation, rotation** — `photo_app` only, no consumer involvement. The
    timer is `03:15 Europe/London` with up to 15 min jitter and `Persistent=true` (it catches up after the
    Pi's 02:28–02:38 reboot window).
 4. **Serving, screen-off, session, installer** — `kitchen-display` only.
 
-> **Known gap (verify before relying on step 2.3):** the contract workflow fetches
-> `https://raw.githubusercontent.com/GeraldPinkney/kitchen-display/main/…`, i.e. it follows the consumer's
-> `main`, it does **not** pin a commit SHA. A kiosk change can therefore break the producer's contract job
-> with no warning and no pin to bump. Tracked as photo_app #47.
+> **Pinning & drift detection:** `contract-check` validates PRs and pushes against the pinned
+> `KD_CONTRACT_REF` commit SHA in `.github/workflows/kitchen-display-contract.yml` so upstream changes on
+> `kitchen-display@main` cannot unexpectedly break `photo_app` PRs. A weekly scheduled `contract-drift`
+> job (also runnable via `workflow_dispatch`) compares the two pinned contract files against
+> `kitchen-display@main`, fails loudly if they diverge, and opens or refreshes a reminder issue to bump
+> `KD_CONTRACT_REF`.
 
 ## 5. Cutover record (2026-11-27)
 

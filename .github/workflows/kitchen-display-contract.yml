@@ -1,5 +1,14 @@
 name: kitchen-display Schema-2 Contract
 
+# Consumer contract pin (GeraldPinkney/kitchen-display).
+# Bump procedure when kitchen-display updates tests/fixtures/photo_manifest.json or kiosk/photo.html:
+#   1. Update KD_CONTRACT_REF below to the target kitchen-display commit SHA.
+#   2. Run this workflow (PR or workflow_dispatch) and verify contract-check passes.
+#   3. Merge once green.
+env:
+  KD_REPO: GeraldPinkney/kitchen-display
+  KD_CONTRACT_REF: 922f9aaddbcb8ae6e5637d34de8b0b26cc353baa
+
 on:
   push:
     branches: [main]
@@ -18,8 +27,10 @@ on:
 
 jobs:
   contract-check:
-    name: Validate schema-2 manifest against kitchen-display
+    name: Validate schema-2 manifest against pinned kitchen-display
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -36,14 +47,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Fetch kitchen-display contract files
+      - name: Fetch pinned kitchen-display contract files
         run: |
           mkdir -p /tmp/kd-contract
           curl -fsSL \
-            https://raw.githubusercontent.com/GeraldPinkney/kitchen-display/main/tests/fixtures/photo_manifest.json \
+            "https://raw.githubusercontent.com/${KD_REPO}/${KD_CONTRACT_REF}/tests/fixtures/photo_manifest.json" \
             -o /tmp/kd-contract/photo_manifest.json
           curl -fsSL \
-            https://raw.githubusercontent.com/GeraldPinkney/kitchen-display/main/kiosk/photo.html \
+            "https://raw.githubusercontent.com/${KD_REPO}/${KD_CONTRACT_REF}/kiosk/photo.html" \
             -o /tmp/kd-contract/photo.html
 
       - name: Validate generated schema-2 manifest against kitchen-display contract
@@ -51,7 +62,7 @@ jobs:
           uv run python - <<'PY'
           import json
           import tempfile
-          from datetime import date, datetime
+          from datetime import date
           from pathlib import Path
           from PIL import Image
 
@@ -77,7 +88,7 @@ jobs:
 
               out_dir = root / "out"
               with PhotoCatalog(root / "catalog.db", cache_dir=root / "cache") as catalog:
-                  res = sync_and_publish(
+                  sync_and_publish(
                       source=LocalFolderSource(lib),
                       catalog=catalog,
                       output_dir=out_dir,
@@ -102,3 +113,109 @@ jobs:
               assert (out_dir / generated["items"][0]["name"]).is_file()
           print("Cross-repo kitchen-display schema-2 contract check passed!")
           PY
+
+  contract-drift:
+    name: Check kitchen-display@main drift against pinned SHA
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Fetch pinned and main contract files
+        run: |
+          mkdir -p /tmp/kd-drift/pinned /tmp/kd-drift/main
+          for rel in "tests/fixtures/photo_manifest.json" "kiosk/photo.html"; do
+            base="$(basename "$rel")"
+            curl -fsSL \
+              "https://raw.githubusercontent.com/${KD_REPO}/${KD_CONTRACT_REF}/${rel}" \
+              -o "/tmp/kd-drift/pinned/${base}"
+            curl -fsSL \
+              "https://raw.githubusercontent.com/${KD_REPO}/main/${rel}" \
+              -o "/tmp/kd-drift/main/${base}"
+          done
+
+      - name: Compare pinned SHA against kitchen-display@main
+        id: diff
+        run: |
+          set -euo pipefail
+          changed=()
+          for rel in "tests/fixtures/photo_manifest.json" "kiosk/photo.html"; do
+            base="$(basename "$rel")"
+            if ! cmp -s "/tmp/kd-drift/pinned/${base}" "/tmp/kd-drift/main/${base}"; then
+              changed+=("$rel")
+              echo "--- Drift detected in ${rel} ---"
+              diff -u "/tmp/kd-drift/pinned/${base}" "/tmp/kd-drift/main/${base}" | head -n 80 || true
+            fi
+          done
+
+          if [ "${#changed[@]}" -eq 0 ]; then
+            echo "CONTRACT DRIFT: pinned and equal (kitchen-display@main matches ${KD_CONTRACT_REF})"
+            {
+              echo "### kitchen-display Contract Drift Check"
+              echo "- **Status:** pinned and equal"
+              echo "- **Pinned SHA:** \`${KD_CONTRACT_REF}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          else
+            changed_csv="$(IFS=', '; echo "${changed[*]}")"
+            main_sha="$(curl -fsSL "https://api.github.com/repos/${KD_REPO}/commits/main" | jq -r '.sha // empty' || true)"
+            if [ -z "$main_sha" ]; then
+              main_sha="main"
+            fi
+            echo "CONTRACT DRIFT: consumer moved on kitchen-display@main (${main_sha}) vs pinned ${KD_CONTRACT_REF} in: ${changed_csv}"
+            {
+              echo "### kitchen-display Contract Drift Check"
+              echo "- **Status:** consumer moved"
+              echo "- **Pinned SHA:** \`${KD_CONTRACT_REF}\`"
+              echo "- **Consumer \`main\` SHA:** \`${main_sha}\`"
+              echo "- **Changed files:** \`${changed_csv}\`"
+              echo ""
+              echo "Update \`KD_CONTRACT_REF\` in \`.github/workflows/kitchen-display-contract.yml\` and verify \`contract-check\` passes."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            echo "changed_files=${changed_csv}" >> "$GITHUB_OUTPUT"
+            echo "main_sha=${main_sha}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or refresh drift reminder issue (scheduled runs)
+        if: steps.diff.outputs.drift == 'true' && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED_FILES: ${{ steps.diff.outputs.changed_files }}
+          MAIN_SHA: ${{ steps.diff.outputs.main_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="chore(ci): bump pinned kitchen-display contract SHA"
+          existing="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${title}\" in:title" --json number,title --jq "map(select(.title == \"${title}\")) | .[0].number // empty")"
+          body=$(cat <<EOF
+          Weekly contract drift check detected consumer changes on \`${KD_REPO}@main\`.
+
+          - **Pinned \`KD_CONTRACT_REF\`:** \`${KD_CONTRACT_REF}\`
+          - **Consumer \`main\` SHA:** \`${MAIN_SHA}\`
+          - **Changed contract files:** \`${CHANGED_FILES}\`
+          - **Workflow run:** ${RUN_URL}
+
+          ### Bump procedure
+          1. Update \`KD_CONTRACT_REF\` in \`.github/workflows/kitchen-display-contract.yml\` to \`${MAIN_SHA}\`.
+          2. Open a PR and confirm \`contract-check\` passes.
+          3. Merge once green (and close this reminder).
+          EOF
+          )
+          if [ -n "$existing" ]; then
+            printf '%s\n' "$body" | gh issue comment "$existing" --repo "${GITHUB_REPOSITORY}" --body-file -
+            echo "Refreshed existing drift reminder issue #${existing}."
+          else
+            printf '%s\n' "$body" | gh issue create --repo "${GITHUB_REPOSITORY}" --title "$title" --body-file -
+            echo "Opened new drift reminder issue."
+          fi
+
+      - name: Fail loudly on contract drift
+        if: steps.diff.outputs.drift == 'true'
+        env:
+          CHANGED_FILES: ${{ steps.diff.outputs.changed_files }}
+          MAIN_SHA: ${{ steps.diff.outputs.main_sha }}
+        run: |
+          echo "::error::Consumer contract moved on ${KD_REPO}@main (${MAIN_SHA}) vs pinned ${KD_CONTRACT_REF} in: ${CHANGED_FILES}. Update KD_CONTRACT_REF in .github/workflows/kitchen-display-contract.yml."
+          exit 1
