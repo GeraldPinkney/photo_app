@@ -111,5 +111,5 @@ Once the supervised push succeeds:
 ---
 
 ## 5. Rotation State Note
-- `photo_app`'s SQLite display history (`last_shown_at`, `show_count` in `/data/catalog.db`, used by `curator.py`) supersedes `kitchen-display #29`'s server-side `seen.json` state.
+- `photo_app`'s SQLite display history (`last_shown_at`, `show_count` in `/data/catalog.db`, used by `curator.py`) supersedes `kitchen-display #29`'s server-side `seen.json` state. Note that it records **publication** (stamped when a deck is published), not verified on-screen viewing — see [architecture.md](architecture.md#3-output-format-incremental-catalog--kitchen-display-delivery).
 - `kitchen-display/kiosk/photo.html` continues to persist its client-side playback index in `localStorage` (`kd-photo-index`).
