@@ -1318,6 +1318,137 @@ def test_publish_local_cross_year_pair_and_near_duplicate_location_collapse(
         validate_schema2_manifest(res.manifest)
 
 
+def test_sync_and_publish_syncs_nextcloud_favorites_with_override_precedence(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from photo_app.sources import SourceListing, SourcePhoto
+
+    def _jpeg_bytes(seed_color: tuple[int, int, int], dt_original: str) -> bytes:
+        from PIL import ImageDraw
+
+        buf = io.BytesIO()
+        img = Image.new("RGB", (1920, 1200), seed_color)
+        draw = ImageDraw.Draw(img)
+        for x in range(0, 1920, 32):
+            draw.rectangle(
+                (x, 0, x + 15, 1199), fill=((seed_color[0] + x) % 255, seed_color[1], 210)
+            )
+        exif = Image.Exif()
+        exif.get_ifd(0x8769)[36867] = dt_original
+        try:
+            img.save(buf, format="JPEG", quality=90, exif=exif)
+        finally:
+            img.close()
+        return buf.getvalue()
+
+    payloads = {
+        "fav_then_cli_exclude.jpg": _jpeg_bytes((70, 110, 150), "2026:06:01 10:00:00"),
+        "cli_fav.jpg": _jpeg_bytes((150, 70, 110), "2026:06:02 10:00:00"),
+        "star_then_unstar.jpg": _jpeg_bytes((110, 150, 70), "2026:06:03 10:00:00"),
+        "later_starred.jpg": _jpeg_bytes((180, 120, 80), "2026:06:04 10:00:00"),
+    }
+    favorites_state: dict[str, bool] = {
+        "fav_then_cli_exclude.jpg": True,
+        "cli_fav.jpg": False,
+        "star_then_unstar.jpg": True,
+        "later_starred.jpg": False,
+    }
+
+    class _ToggleFavoriteSource:
+        def list_photos(self) -> SourceListing:
+            return SourceListing(
+                photos=tuple(
+                    SourcePhoto(
+                        rel_path=rel,
+                        fingerprint=PhotoFingerprint(
+                            size=len(raw), mtime=1700000000.0, etag=f'"{rel}-v1"'
+                        ),
+                        favorite=favorites_state[rel],
+                    )
+                    for rel, raw in sorted(payloads.items())
+                )
+            )
+
+        def fetch_bytes(self, photo: SourcePhoto) -> bytes:
+            return payloads[photo.rel_path]
+
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+    cfg = DisplayConfig(caption_font_path="/nonexistent/DejaVuSans.ttf")
+    source = _ToggleFavoriteSource()
+
+    with PhotoCatalog(db_path) as catalog:
+        # Run 1: Nextcloud stars propagate into catalog.db as nextcloud:favorite
+        res1 = sync_and_publish(
+            source=source,
+            catalog=catalog,
+            output_dir=out_dir,
+            origin="nc.example.test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+        )
+        assert res1.manifest["count"] == 4
+        e_fav = catalog.get("fav_then_cli_exclude.jpg")
+        e_star = catalog.get("star_then_unstar.jpg")
+        e_cli = catalog.get("cli_fav.jpg")
+        assert e_fav is not None and e_fav.user_override == "favorite"
+        assert e_fav.override_note == "nextcloud:favorite"
+        assert e_star is not None and e_star.user_override == "favorite"
+        assert e_star.override_note == "nextcloud:favorite"
+        assert e_cli is not None and e_cli.user_override is None
+
+        # User sets explicit CLI overrides: exclude a Nextcloud-starred photo & favorite another
+        catalog.set_user_override("fav_then_cli_exclude.jpg", "exclude", note="boring window")
+        catalog.set_user_override("cli_fav.jpg", "favorite", note="family pick")
+        # User un-stars star_then_unstar.jpg in Nextcloud (ETags unchanged -> cache-hit path)
+        favorites_state["star_then_unstar.jpg"] = False
+
+        res2 = sync_and_publish(
+            source=source,
+            catalog=catalog,
+            output_dir=out_dir,
+            origin="nc.example.test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+        )
+        published_sources = [src for item in res2.manifest["items"] for src in item["sources"]]
+        assert "fav_then_cli_exclude.jpg" not in published_sources
+        assert "cli_fav.jpg" in published_sources
+
+        # Precedence checks persisted in catalog.db
+        e_fav2 = catalog.get("fav_then_cli_exclude.jpg")
+        assert e_fav2 is not None
+        assert e_fav2.user_override == "exclude"
+        assert e_fav2.override_note == "boring window"
+
+        e_cli2 = catalog.get("cli_fav.jpg")
+        assert e_cli2 is not None
+        assert e_cli2.user_override == "favorite"
+        assert e_cli2.override_note == "family pick"
+
+        e_star2 = catalog.get("star_then_unstar.jpg")
+        assert e_star2 is not None
+        assert e_star2.user_override is None
+        assert e_star2.override_note is None
+
+        # Run 3: dry_run=True must NOT mutate catalog.db when a photo becomes starred
+        favorites_state["later_starred.jpg"] = True
+        _ = sync_and_publish(
+            source=source,
+            catalog=catalog,
+            output_dir=out_dir,
+            origin="nc.example.test",
+            today=date(2026, 6, 20),
+            display_config=cfg,
+            dry_run=True,
+        )
+        e_later = catalog.get("later_starred.jpg")
+        assert e_later is not None
+        assert e_later.user_override is None
+
+
 def test_publishers_modules_have_no_cli_or_ml_imports() -> None:
     pub_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "publishers"
     forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")

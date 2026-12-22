@@ -623,6 +623,156 @@ def test_nextcloud_aborts_via_error_rate_guard_when_over_20_percent_collections_
             source.list_photos()
 
 
+def test_nextcloud_parses_oc_favorite_and_tolerates_missing_property() -> None:
+    seen_bodies: list[bytes] = []
+    xml_body = b"""<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/starred_int.jpg</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"s1"</d:getetag>
+        <d:getcontentlength>100</d:getcontentlength>
+        <oc:favorite>1</oc:favorite>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/starred_bool.jpg</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"s2"</d:getetag>
+        <d:getcontentlength>100</d:getcontentlength>
+        <oc:favorite>true</oc:favorite>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/unstarred.jpg</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"u1"</d:getetag>
+        <d:getcontentlength>100</d:getcontentlength>
+        <oc:favorite>0</oc:favorite>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/kiosk/Photos/plain_dav.jpg</d:href>
+    <d:propstat>
+      <d:prop>
+        <oc:favorite/>
+      </d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getetag>"p1"</d:getetag>
+        <d:getcontentlength>100</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>
+"""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content)
+        return httpx.Response(207, content=xml_body)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        listing = source.list_photos()
+
+    assert len(seen_bodies) == 1
+    assert b"http://owncloud.org/ns" in seen_bodies[0]
+    assert b"favorite" in seen_bodies[0]
+
+    by_rel = {p.rel_path: p for p in listing.photos}
+    assert by_rel["starred_int.jpg"].favorite is True
+    assert by_rel["starred_bool.jpg"].favorite is True
+    assert by_rel["unstarred.jpg"].favorite is False
+    assert by_rel["plain_dav.jpg"].favorite is False
+
+
+def test_nextcloud_skips_excluded_folders_and_supports_env_override() -> None:
+    root = "/remote.php/dav/files/kiosk/Photos/"
+    requested: list[str] = []
+    routes = {
+        root: (
+            207,
+            _propfind_xml(
+                root,
+                subdirs=("Keep", "no-frame", "No-Frame", ".no-frame", "Private"),
+                files=("root.jpg",),
+            ),
+        ),
+        f"{root}Keep/": (
+            207,
+            _propfind_xml(f"{root}Keep/", subdirs=("no-frame",), files=("good.jpg",)),
+        ),
+        f"{root}Keep/no-frame/": (
+            207,
+            _propfind_xml(f"{root}Keep/no-frame/", files=("nested.jpg",)),
+        ),
+        f"{root}no-frame/": (207, _propfind_xml(f"{root}no-frame/", files=("hidden1.jpg",))),
+        f"{root}No-Frame/": (207, _propfind_xml(f"{root}No-Frame/", files=("hidden2.jpg",))),
+        f"{root}.no-frame/": (207, _propfind_xml(f"{root}.no-frame/", files=("hidden3.jpg",))),
+        f"{root}Private/": (207, _propfind_xml(f"{root}Private/", files=("priv.jpg",))),
+    }
+
+    # 1. Default exclude_folders skips no-frame (case-insensitive, nested) and dotdirs
+    with httpx.Client(transport=_build_url_map_transport(routes, requested)) as client:
+        source = NextcloudWebDAVSource(_make_config(), client=client)
+        listing = source.list_photos()
+
+    assert [p.rel_path for p in listing.photos] == ["Keep/good.jpg", "Private/priv.jpg", "root.jpg"]
+    assert all("no-frame" not in path.lower() for path in requested)
+
+    # 2. NEXTCLOUD_PHOTO_EXCLUDE_FOLDERS configures custom exclude folder names via from_env()
+    requested_custom: list[str] = []
+    cfg_custom = NextcloudConfig.from_env(
+        environ={
+            "NEXTCLOUD_PHOTO_URL": "https://cloud.example.com/remote.php/dav/files/kiosk/Photos/",
+            "NEXTCLOUD_PHOTO_USER": "kiosk",
+            "NEXTCLOUD_PHOTO_APP_PASSWORD": "secret",
+            "NEXTCLOUD_PHOTO_EXCLUDE_FOLDERS": "private, no-frame",
+        }
+    )
+    assert cfg_custom.exclude_folders == frozenset({"private", "no-frame"})
+    with httpx.Client(transport=_build_url_map_transport(routes, requested_custom)) as client:
+        listing_custom = NextcloudWebDAVSource(cfg_custom, client=client).list_photos()
+    assert [p.rel_path for p in listing_custom.photos] == ["Keep/good.jpg", "root.jpg"]
+    assert all("private" not in path.lower() for path in requested_custom)
+
+    # 3. Explicitly blank NEXTCLOUD_PHOTO_EXCLUDE_FOLDERS disables non-dot folder exclusions
+    cfg_none = NextcloudConfig.from_env(
+        environ={
+            "NEXTCLOUD_PHOTO_URL": "https://cloud.example.com/remote.php/dav/files/kiosk/Photos/",
+            "NEXTCLOUD_PHOTO_USER": "kiosk",
+            "NEXTCLOUD_PHOTO_APP_PASSWORD": "secret",
+            "NEXTCLOUD_PHOTO_EXCLUDE_FOLDERS": "",
+        }
+    )
+    assert cfg_none.exclude_folders == frozenset()
+
+
 def test_sources_modules_have_no_cli_or_ml_imports() -> None:
     sources_dir = Path(__file__).resolve().parents[1] / "src" / "photo_app" / "sources"
     forbidden = ("photo_app.cli", "onnxruntime", "torch", "transformers")

@@ -977,3 +977,198 @@ def test_cli_calibrate_dedup_photos_dir_and_catalog_db_and_errors(tmp_path: Path
     )
     assert rc_bad == 2
     assert "baseline" in err_bad.getvalue().lower()
+
+
+def test_cli_override_exclude_favorite_list_clear_and_publish_roundtrip(tmp_path: Path) -> None:
+    import json
+
+    from photo_app.catalog import PhotoCatalog
+
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "beach.jpg", (1920, 1200), dt_original="2026:06:01 10:00:00")
+    _write_jpeg(
+        lib_dir / "2026" / "plant.jpg", (1920, 1200), dt_original="2026:06:02 10:00:00", flip=True
+    )
+    _write_jpeg(lib_dir / "2026" / "receipt.jpg", (1920, 1200), dt_original="2026:06:03 10:00:00")
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+
+    # 1. Missing catalog DB fails fast with exit 2
+    err_missing = io.StringIO()
+    rc_missing = run_cli(
+        ["override", "list", "--catalog-db", str(db_path)],
+        stdout=io.StringIO(),
+        stderr=err_missing,
+    )
+    assert rc_missing == 2
+    assert "not found" in err_missing.getvalue().lower()
+
+    # 2. Initial publish with classifier=None includes all 3 photos
+    rc_pub1 = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+        ],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_pub1 == 0
+    manifest1 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    sources1 = [src for item in manifest1["items"] for src in item["sources"]]
+    assert sorted(sources1) == ["2026/beach.jpg", "2026/plant.jpg", "2026/receipt.jpg"]
+
+    # Empty override list succeeds cleanly
+    out_empty = io.StringIO()
+    rc_empty = run_cli(
+        ["override", "list", "--catalog-db", str(db_path)],
+        stdout=out_empty,
+        stderr=io.StringIO(),
+    )
+    assert rc_empty == 0
+    assert "no user overrides" in out_empty.getvalue().lower()
+
+    # 3. `photo-app override exclude` persists exclude and hides photo even with classifier=None
+    out_ex = io.StringIO()
+    err_ex = io.StringIO()
+    rc_ex = run_cli(
+        [
+            "override",
+            "exclude",
+            "2026/plant.jpg",
+            "--note",
+            "window plant",
+            "--catalog-db",
+            str(db_path),
+        ],
+        stdout=out_ex,
+        stderr=err_ex,
+    )
+    assert rc_ex == 0
+    assert err_ex.getvalue() == ""
+    assert "exclude" in out_ex.getvalue()
+    assert "2026/plant.jpg" in out_ex.getvalue()
+
+    rc_pub2 = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+        ],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_pub2 == 0
+    manifest2 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    sources2 = [src for item in manifest2["items"] for src in item["sources"]]
+    assert "2026/plant.jpg" not in sources2
+    assert "2026/beach.jpg" in sources2
+
+    # 4. `photo-app override favorite` persists favorite and overrides semantic exclusion
+    out_fav = io.StringIO()
+    rc_fav = run_cli(
+        [
+            "override",
+            "favorite",
+            "2026/receipt.jpg",
+            "--note",
+            "keepsake ticket",
+            "--catalog-db",
+            str(db_path),
+        ],
+        stdout=out_fav,
+        stderr=io.StringIO(),
+    )
+    assert rc_fav == 0
+    assert "favorite" in out_fav.getvalue()
+
+    fake = _FakeClassifier()
+    rc_pub3 = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            "--labels",
+            "travel",
+            "--exclusions",
+            "receipt",
+        ],
+        classifier=fake,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc_pub3 == 0
+    manifest3 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    sources3 = [src for item in manifest3["items"] for src in item["sources"]]
+    assert "2026/receipt.jpg" in sources3
+    assert "2026/plant.jpg" not in sources3
+
+    # 5. `photo-app override list` prints a readable table with both active overrides
+    out_list = io.StringIO()
+    rc_list = run_cli(
+        ["override", "list", "--catalog-db", str(db_path)],
+        stdout=out_list,
+        stderr=io.StringIO(),
+    )
+    assert rc_list == 0
+    list_text = out_list.getvalue()
+    assert "2026/plant.jpg" in list_text
+    assert "exclude" in list_text
+    assert "window plant" in list_text
+    assert "2026/receipt.jpg" in list_text
+    assert "favorite" in list_text
+    assert "keepsake ticket" in list_text
+
+    # 6. `photo-app override clear` removes the override cleanly
+    out_clr = io.StringIO()
+    rc_clr = run_cli(
+        ["override", "clear", "2026/plant.jpg", "--catalog-db", str(db_path)],
+        stdout=out_clr,
+        stderr=io.StringIO(),
+    )
+    assert rc_clr == 0
+    with PhotoCatalog(db_path) as cat:
+        entry = cat.get("2026/plant.jpg")
+        assert entry is not None
+        assert entry.user_override is None
+        assert entry.override_note is None
+
+    out_list2 = io.StringIO()
+    assert (
+        run_cli(
+            ["override", "list", "--catalog-db", str(db_path)],
+            stdout=out_list2,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert "2026/plant.jpg" not in out_list2.getvalue()
+    assert "2026/receipt.jpg" in out_list2.getvalue()
+
+    # 7. Unknown rel_path returns exit 2 with clear stderr message
+    err_unk = io.StringIO()
+    rc_unk = run_cli(
+        ["override", "exclude", "2026/does_not_exist.jpg", "--catalog-db", str(db_path)],
+        stdout=io.StringIO(),
+        stderr=err_unk,
+    )
+    assert rc_unk == 2
+    assert "does_not_exist.jpg" in err_unk.getvalue()

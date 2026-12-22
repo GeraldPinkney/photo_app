@@ -977,6 +977,34 @@ def verify_published_manifest(
             http.close()
 
 
+NEXTCLOUD_FAVORITE_NOTE = "nextcloud:favorite"
+
+
+def _sync_source_favorite(
+    catalog: PhotoCatalog,
+    entry: CatalogEntry,
+    *,
+    favorite: bool,
+    dry_run: bool,
+) -> CatalogEntry:
+    """Propagate source-level star metadata without clobbering explicit CLI overrides."""
+    if favorite:
+        if entry.user_override is not None:
+            return entry
+        if dry_run:
+            return replace(entry, user_override="favorite", override_note=NEXTCLOUD_FAVORITE_NOTE)
+        return catalog.set_user_override(
+            entry.rel_path,
+            "favorite",
+            note=NEXTCLOUD_FAVORITE_NOTE,
+        )
+    if entry.user_override == "favorite" and entry.override_note == NEXTCLOUD_FAVORITE_NOTE:
+        if dry_run:
+            return replace(entry, user_override=None, override_note=None)
+        return catalog.set_user_override(entry.rel_path, None, note=None)
+    return entry
+
+
 def sync_and_publish(
     *,
     source: PhotoSource,
@@ -1035,13 +1063,23 @@ def sync_and_publish(
             if s1_ok and s2_ok:
                 existing = catalog.get(src_photo.rel_path)
                 if existing is not None:
-                    entries_by_rel[src_photo.rel_path] = existing
+                    entries_by_rel[src_photo.rel_path] = _sync_source_favorite(
+                        catalog,
+                        existing,
+                        favorite=src_photo.favorite,
+                        dry_run=dry_run,
+                    )
                     continue
 
             if dry_run:
                 existing = catalog.get(src_photo.rel_path)
                 if existing is not None:
-                    entries_by_rel[src_photo.rel_path] = existing
+                    entries_by_rel[src_photo.rel_path] = _sync_source_favorite(
+                        catalog,
+                        existing,
+                        favorite=src_photo.favorite,
+                        dry_run=True,
+                    )
                 continue
 
             try:
@@ -1103,10 +1141,16 @@ def sync_and_publish(
                     dhash=photo_dhash,
                     classification=classification,
                 )
-                entries_by_rel[src_photo.rel_path] = catalog.checkpoint_analysis(
+                checkpointed = catalog.checkpoint_analysis(
                     analysis,
                     local_cache_name=cached_path.name,
                     location=resolved_location,
+                )
+                entries_by_rel[src_photo.rel_path] = _sync_source_favorite(
+                    catalog,
+                    checkpointed,
+                    favorite=src_photo.favorite,
+                    dry_run=False,
                 )
             except Exception as exc:
                 sync_errors.append(

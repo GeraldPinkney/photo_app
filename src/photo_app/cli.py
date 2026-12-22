@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Analyze and classify a local directory of photos. "
             "Subcommands: 'photo-app models', 'photo-app calibrate', "
-            "'photo-app calibrate-dedup', and 'photo-app publish'."
+            "'photo-app calibrate-dedup', 'photo-app override', and 'photo-app publish'."
         ),
     )
     parser.add_argument(
@@ -988,6 +988,87 @@ def _run_publish_cli(
     return 0
 
 
+def _build_override_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="photo-app override",
+        description="Manage explicit favorite/exclude user overrides in catalog.db.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    def _add_db_arg(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--catalog-db",
+            type=Path,
+            default=Path("data/catalog.db"),
+            help="Path to the SQLite catalog database (default: data/catalog.db).",
+        )
+
+    for action_name, help_text in (
+        ("exclude", "Permanently exclude a photo from curated decks."),
+        ("favorite", "Mark a photo as a favorite (boosts score and bypasses semantic exclusions)."),
+    ):
+        p = sub.add_parser(action_name, help=help_text)
+        p.add_argument("rel_path", help="Catalog relative path of the photo.")
+        p.add_argument(
+            "--note", default=None, help="Optional human-readable note for the override."
+        )
+        _add_db_arg(p)
+
+    p_clear = sub.add_parser("clear", help="Remove any explicit user override for a photo.")
+    p_clear.add_argument("rel_path", help="Catalog relative path of the photo.")
+    _add_db_arg(p_clear)
+
+    p_list = sub.add_parser("list", help="List all active user overrides in catalog.db.")
+    _add_db_arg(p_list)
+    return parser
+
+
+def _run_override_cli(
+    argv: Sequence[str],
+    *,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    args = _build_override_parser().parse_args(list(argv))
+    db_path: Path = args.catalog_db
+    if not db_path.is_file():
+        err.write(f"Error: catalog database not found: {db_path}\n")
+        return 2
+
+    with PhotoCatalog(db_path) as catalog:
+        if args.action == "list":
+            entries = [e for e in catalog.list_entries() if e.user_override is not None]
+            if not entries:
+                out.write("No user overrides configured.\n")
+                return 0
+            headers = ["Override", "Photo", "Note"]
+            rows = [
+                [entry.user_override or "", entry.rel_path, entry.override_note or ""]
+                for entry in entries
+            ]
+            widths = [
+                max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))
+            ]
+            out.write("  ".join(headers[i].ljust(widths[i]) for i in range(3)).rstrip() + "\n")
+            out.write("  ".join("-" * width for width in widths) + "\n")
+            for row in rows:
+                out.write("  ".join(row[i].ljust(widths[i]) for i in range(3)).rstrip() + "\n")
+            return 0
+
+        try:
+            if args.action == "clear":
+                catalog.set_user_override(args.rel_path, None, note=None)
+                out.write(f"Cleared override for {args.rel_path}\n")
+            else:
+                catalog.set_user_override(args.rel_path, args.action, note=args.note)
+                note_suffix = f" ({args.note})" if args.note else ""
+                out.write(f"Set override '{args.action}' for {args.rel_path}{note_suffix}\n")
+        except KeyError:
+            err.write(f"Error: photo not found in catalog: {args.rel_path}\n")
+            return 2
+    return 0
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -1010,6 +1091,8 @@ def run_cli(
         return _run_calibrate_cli(raw_argv[1:], classifier=classifier, out=out, err=err)
     if raw_argv and raw_argv[0] == "calibrate-dedup":
         return _run_calibrate_dedup_cli(raw_argv[1:], out=out, err=err)
+    if raw_argv and raw_argv[0] == "override":
+        return _run_override_cli(raw_argv[1:], out=out, err=err)
     if raw_argv and raw_argv[0] == "publish":
         return _run_publish_cli(raw_argv[1:], classifier=classifier, out=out, err=err)
 
