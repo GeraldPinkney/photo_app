@@ -171,3 +171,34 @@ CRON_TZ=Europe/London
 ```bash
 cd ~/photo-app && docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml pull
 ```
+
+---
+
+## 5. Manual User Overrides (Favorites & Exclusions)
+
+You can deterministically boost or hide individual photos without waiting for ML tuning — either directly from Nextcloud (zero SSH) or via the `photo-app override` CLI on `dockerpi`. Source photos in Nextcloud are never modified or deleted.
+
+### A. From Nextcloud Mobile / Web App (Read-Only Sync)
+- **Favorite (star) a photo in Nextcloud:** During WebDAV discovery (`PROPFIND <oc:favorite>`), starred photos automatically receive `user_override='favorite'` (`override_note='nextcloud:favorite'`), boosting their curation score and bypassing semantic exclusions. Un-starring in Nextcloud clears that synced favorite on the next run.
+- **Hide photos via an excluded folder:** Move unwanted photos into a folder named `no-frame` (case-insensitive, anywhere in the tree) or any dot-prefixed folder such as `.no-frame`. `NextcloudWebDAVSource` skips those folders during discovery. Override the folder list with `NEXTCLOUD_PHOTO_EXCLUDE_FOLDERS` (comma-separated names; set empty to disable non-dot folder skips).
+
+### B. From the CLI on `dockerpi`
+Explicit CLI overrides survive re-analysis and take precedence over Nextcloud stars (a CLI `exclude` is never clobbered by a Nextcloud star, and un-starring in Nextcloud will not clear a CLI-set `favorite`):
+
+```bash
+cd ~/photo-app
+
+# Permanently hide a specific photo from future curated decks
+docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+  override exclude "2026/05/IMG_1234.jpg" --note "window plant" --catalog-db /data/catalog.db
+
+# Force-boost a photo and bypass semantic exclusions
+docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+  override favorite "2026/05/IMG_5678.jpg" --note "family favorite" --catalog-db /data/catalog.db
+
+# Inspect active overrides or remove one
+docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+  override list --catalog-db /data/catalog.db
+docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+  override clear "2026/05/IMG_1234.jpg" --catalog-db /data/catalog.db
+```

@@ -30,19 +30,22 @@ from photo_app.sources.base import (
 )
 
 DAV_NS = "{DAV:}"
+OC_NS = "{http://owncloud.org/ns}"
 PROPFIND_BODY = (
     '<?xml version="1.0" encoding="utf-8"?>'
-    '<d:propfind xmlns:d="DAV:">'
+    '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
     "<d:prop>"
     "<d:resourcetype/>"
     "<d:getetag/>"
     "<d:getlastmodified/>"
     "<d:getcontentlength/>"
+    "<oc:favorite/>"
     "</d:prop>"
     "</d:propfind>"
 )
 
 WEBDAV_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+DEFAULT_EXCLUDE_FOLDERS: frozenset[str] = frozenset({"no-frame"})
 HEIC_EXTENSION = ".heic"
 SOFT_COLLECTION_ERROR_STATUSES: frozenset[int] = frozenset({403, 404, 423})
 DEFAULT_DOWNLOAD_CHUNK_SIZE = 65536
@@ -59,6 +62,7 @@ class NextcloudConfig:
     app_password: str
     include_heic: bool = False
     extensions: frozenset[str] = WEBDAV_IMAGE_EXTENSIONS
+    exclude_folders: frozenset[str] = DEFAULT_EXCLUDE_FOLDERS
     connect_timeout: float = 10.0
     read_timeout: float = 60.0
     propfind_max_attempts: int = DEFAULT_PROPFIND_MAX_ATTEMPTS
@@ -81,6 +85,11 @@ class NextcloudConfig:
             raise ValueError("download_chunk_size must be positive")
         object.__setattr__(self, "base_url", normalized_url.rstrip("/") + "/")
         object.__setattr__(self, "extensions", frozenset(ext.lower() for ext in self.extensions))
+        object.__setattr__(
+            self,
+            "exclude_folders",
+            frozenset(name.strip().lower() for name in self.exclude_folders if name.strip()),
+        )
 
     @classmethod
     def from_env(
@@ -99,11 +108,18 @@ class NextcloudConfig:
         missing = [name for name in required if not source_env.get(name, "").strip()]
         if missing:
             raise ValueError(f"missing required environment variable(s): {', '.join(missing)}")
+        raw_excludes = source_env.get("NEXTCLOUD_PHOTO_EXCLUDE_FOLDERS")
+        exclude_folders = (
+            DEFAULT_EXCLUDE_FOLDERS
+            if raw_excludes is None
+            else frozenset(part.strip().lower() for part in raw_excludes.split(",") if part.strip())
+        )
         return cls(
             base_url=source_env["NEXTCLOUD_PHOTO_URL"].strip(),
             username=source_env["NEXTCLOUD_PHOTO_USER"].strip(),
             app_password=source_env["NEXTCLOUD_PHOTO_APP_PASSWORD"].strip(),
             include_heic=include_heic,
+            exclude_folders=exclude_folders,
         )
 
 
@@ -112,6 +128,13 @@ def _prop_text(prop: ET.Element, tag: str) -> str:
     if elem is None or elem.text is None:
         return ""
     return elem.text.strip()
+
+
+def _is_favorite(prop: ET.Element) -> bool:
+    elem = prop.find(f"{OC_NS}favorite")
+    if elem is None or elem.text is None:
+        return False
+    return elem.text.strip().lower() in {"1", "true"}
 
 
 def _select_ok_prop(response: ET.Element) -> ET.Element | None:
@@ -159,6 +182,7 @@ def parse_propfind(
     *,
     include_heic: bool = False,
     extensions: AbstractSet[str] = WEBDAV_IMAGE_EXTENSIONS,
+    exclude_folders: AbstractSet[str] = DEFAULT_EXCLUDE_FOLDERS,
 ) -> tuple[list[str], list[SourcePhoto], int]:
     """Parse a ``Depth: 1`` WebDAV PROPFIND XML body into ``(subdirs, photos, skipped_heic)``."""
     try:
@@ -167,6 +191,7 @@ def parse_propfind(
         raise SyncError(f"invalid WebDAV XML from {collection_url}: {exc}") from exc
 
     normalized_exts = frozenset(ext.lower() for ext in extensions)
+    excluded_dirs = frozenset(name.strip().lower() for name in exclude_folders if name.strip())
     subdirs: list[str] = []
     photos: list[SourcePhoto] = []
     skipped_heic = 0
@@ -190,9 +215,13 @@ def parse_propfind(
         is_dir = resourcetype is not None and resourcetype.find(f"{DAV_NS}collection") is not None
         if is_dir:
             dir_parts = PurePosixPath(rel_path.rstrip("/")).parts
-            if any(part.startswith(".") for part in dir_parts):
+            if any(part.startswith(".") or part.lower() in excluded_dirs for part in dir_parts):
                 continue
             subdirs.append(resolved_url.rstrip("/") + "/")
+            continue
+
+        parent_parts = PurePosixPath(rel_path).parts[:-1]
+        if any(part.startswith(".") or part.lower() in excluded_dirs for part in parent_parts):
             continue
 
         suffix = PurePosixPath(rel_path).suffix.lower()
@@ -215,6 +244,7 @@ def parse_propfind(
                 fingerprint=PhotoFingerprint(size=size, mtime=mtime_val, etag=etag),
                 url=resolved_url,
                 raw_mtime=raw_mtime,
+                favorite=_is_favorite(prop),
             )
         )
 
@@ -371,6 +401,7 @@ class NextcloudWebDAVSource:
                 base_path,
                 include_heic=self._config.include_heic,
                 extensions=self._config.extensions,
+                exclude_folders=self._config.exclude_folders,
             )
             discovered.extend(photos)
             skipped_heic_total += skipped_heic

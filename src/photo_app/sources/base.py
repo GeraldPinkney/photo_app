@@ -49,6 +49,7 @@ class SourcePhoto:
     url: str | None = None
     local_path: Path | None = None
     raw_mtime: str | None = None
+    favorite: bool = False
 
     def __post_init__(self) -> None:
         if not self.rel_path:
