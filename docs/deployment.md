@@ -75,12 +75,35 @@ The container runs as non-root user `photoapp` (default UID/GID `1000:1000`).
    docker unshare chown 1000:1000 ~/photo-app/secrets/id_ed25519 ~/photo-app/secrets/known_hosts
    ```
 
-### D. Optional: Fetch Pinned Stage 2 ONNX Vision Weights
-```bash
-docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
-  models fetch clip-vit-b32-int8 --models-dir /data/models
-```
-Place your calibrated prompt embeddings bank alongside the model (e.g., `~/photo-app/data/models/embeddings.json`) and add `--onnx-model`, `--embeddings`, `--labels`, and `--exclusions` to your compose override once calibrated via `photo-app calibrate`.
+### D. Optional: Enable Stage 2 ONNX CLIP Filtering & Wall-Worthiness Scoring
+1. **Fetch the pinned INT8 vision model weights** (never committed to git):
+   ```bash
+   docker compose -f docker-compose.yml -f deploy/docker-compose.override.yml run --rm photo-app \
+     models fetch clip-vit-b32-int8 --models-dir /data/models
+   ```
+2. **Generate the curated prompt-embedding JSON bank offline** (on your workstation or build host; uses `transformers` + `torch` only at build time, never inside the runtime container):
+   ```bash
+   uv run --with transformers --with torch photo-app models build-embeddings \
+     --output data/models/prompt_bank.json
+   ```
+   Copy `prompt_bank.json` to `~/photo-app/data/models/prompt_bank.json` on `dockerpi` (and align ownership with `docker unshare chown 1000:1000 ~/photo-app/data/models/prompt_bank.json`).
+3. **Calibrate against a small local gitignored golden set** (include real receipts/spec plates with `expected_exclude=true` and mundane snaps like a window plant with `expected_low_interest=true`):
+   ```csv
+   rel_path,expected_exclude,expected_category,expected_low_interest
+   2026/beach.jpg,false,landscape_nature,false
+   2026/window_plant.jpg,false,,true
+   2026/receipt.jpg,true,,false
+   ```
+   ```bash
+   uv run photo-app calibrate data/golden.csv --photos-dir data/sample_photos \
+     --onnx-model data/models/clip-vit-b32-vision-int8.onnx \
+     --embeddings data/models/prompt_bank.json \
+     --model-preset clip-vit-b32-int8 \
+     --labels family_people,pets,landscape_nature,travel_architecture,celebration \
+     --exclusions receipt,document,screenshot,whiteboard,product_label,reference_snapshot \
+     --min-interest-score 0.40
+   ```
+4. **Verify with `--dry-run`**, then uncomment the Stage 2 flags (`--onnx-model`, `--embeddings`, `--model-preset`, `--labels`, `--exclusions`, and optional `--min-interest-score`) in `deploy/docker-compose.override.yml`. When Stage 2 flags are omitted (`classifier=None`), curation runs Stage 1 only with zero regressions.
 
 ---
 

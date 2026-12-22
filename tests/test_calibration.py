@@ -153,3 +153,74 @@ def test_evaluate_golden_set_computes_precision_recall_and_confusion(tmp_path: P
     assert "Recall: 50.0%" in text
     assert "keep_fp.jpg" in text
     assert "Category Accuracy: 1/2 (50.0%)" in text
+
+
+def test_calibration_evaluates_wall_worthiness_and_low_interest_threshold(tmp_path: Path) -> None:
+    photos_dir = tmp_path / "photos"
+    for rel in ("sunset.jpg", "window_plant.jpg", "shelf_item.jpg", "receipt.jpg"):
+        _make_jpeg(photos_dir / rel)
+
+    csv_path = tmp_path / "golden_interest.csv"
+    csv_path.write_text(
+        "rel_path,expected_exclude,expected_category,expected_low_interest\n"
+        "sunset.jpg,false,landscape_nature,false\n"
+        "window_plant.jpg,false,,true\n"
+        "shelf_item.jpg,false,,true\n"
+        "receipt.jpg,true,,false\n",
+        encoding="utf-8",
+    )
+    examples = load_golden_set(csv_path)
+    assert [e.expected_low_interest for e in examples] == [False, True, True, False]
+
+    classifier = _StubCalibrationClassifier(
+        {
+            "sunset.jpg": ClassificationResult(
+                categories=("landscape_nature",),
+                scores={"landscape_nature": 0.45},
+                interest_score=0.88,
+                model_version="clip-vit-b32-int8:v1",
+            ),
+            "window_plant.jpg": ClassificationResult(
+                categories=(),
+                interest_score=0.22,
+                model_version="clip-vit-b32-int8:v1",
+            ),
+            "shelf_item.jpg": ClassificationResult(
+                categories=(),
+                interest_score=0.52,
+                model_version="clip-vit-b32-int8:v1",
+            ),
+            "receipt.jpg": ClassificationResult(
+                exclusions=("receipt",),
+                exclusion_scores={"receipt": 0.85},
+                interest_score=0.10,
+                model_version="clip-vit-b32-int8:v1",
+            ),
+        }
+    )
+
+    report = evaluate_golden_set(
+        classifier,
+        photos_dir,
+        examples,
+        categories=("landscape_nature",),
+        exclusions=("receipt",),
+        min_interest_score=0.40,
+    )
+    assert report.interest_summary is not None
+    assert report.interest_summary.kept_mean == pytest.approx(0.88)
+    assert report.interest_summary.low_interest_mean == pytest.approx((0.22 + 0.52) / 2.0)
+    assert report.interest_summary.threshold == pytest.approx(0.40)
+    assert report.interest_summary.metrics is not None
+    # window_plant caught (TP=1), shelf_item missed (FN=1), sunset kept (TN=1), FP=0
+    assert (
+        report.interest_summary.metrics.tp,
+        report.interest_summary.metrics.fp,
+        report.interest_summary.metrics.tn,
+        report.interest_summary.metrics.fn,
+    ) == (1, 0, 1, 1)
+
+    text = format_calibration_report(report)
+    assert "Wall-Worthiness" in text
+    assert "0.40" in text
+    assert "shelf_item.jpg" in text

@@ -40,3 +40,18 @@ services:
       - ${PI_VERIFY_URL:-http://192.168.178.56:8788/photos/manifest.json}
       - --min-slides
       - ${PHOTO_APP_MIN_SLIDES:-50}
+      # Optional Stage 2 ONNX CLIP filtering & wall-worthiness scoring (#51).
+      # Uncomment after fetching clip-vit-b32-int8, generating prompt_bank.json via
+      # `photo-app models build-embeddings`, and calibrating on a local golden set:
+      # - --onnx-model
+      # - /data/models/clip-vit-b32-vision-int8.onnx
+      # - --embeddings
+      # - /data/models/prompt_bank.json
+      # - --model-preset
+      # - clip-vit-b32-int8
+      # - --labels
+      # - ${PHOTO_APP_LABELS:-family_people,pets,landscape_nature,travel_architecture,celebration}
+      # - --exclusions
+      # - ${PHOTO_APP_EXCLUSIONS:-receipt,document,screenshot,whiteboard,product_label,reference_snapshot}
+      # - --min-interest-score
+      # - ${PHOTO_APP_MIN_INTEREST_SCORE:-0.40}

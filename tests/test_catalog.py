@@ -734,3 +734,82 @@ def test_catalog_persists_gps_and_location_and_migrates_v1_database(tmp_path: Pa
         assert row.latitude is None
         assert row.longitude is None
         assert row.location is None
+        assert row.interest_score is None
+
+
+def test_catalog_persists_interest_score_and_migrates_v2_schema(tmp_path: Path) -> None:
+    from photo_app.catalog import _MIGRATION_V1_SQL, _MIGRATION_V2_SQL
+
+    # 1. Pre-existing v2 catalog.db migrates cleanly to v3 without losing data
+    v2_db = tmp_path / "v2" / "catalog.db"
+    v2_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(v2_db)
+    try:
+        conn.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        for sql_block in (_MIGRATION_V1_SQL, _MIGRATION_V2_SQL):
+            for stmt in sql_block.split(";"):
+                if stmt.strip():
+                    conn.execute(stmt)
+        now_iso = datetime.now(UTC).isoformat()
+        conn.execute("INSERT INTO schema_migrations VALUES (1, ?)", (now_iso,))
+        conn.execute("INSERT INTO schema_migrations VALUES (2, ?)", (now_iso,))
+        conn.execute(
+            """
+            INSERT INTO photos (
+                rel_path, local_cache_name, etag, mtime, size,
+                schema_version, analyzer_version, width, height,
+                latitude, longitude, location, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 2, 1, 1920, 1200, 50.2, -5.4, 'St Ives, UK', ?)
+            """,
+            ("v2_photo.jpg", "abc-v2.jpg", '"e2"', 100.0, 500, now_iso),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with PhotoCatalog(v2_db) as catalog:
+        assert catalog.schema_version() == CATALOG_SCHEMA_VERSION
+        existing = catalog.get("v2_photo.jpg")
+        assert existing is not None
+        assert existing.location == "St Ives, UK"
+        assert existing.interest_score is None
+
+        # 2. checkpoint_stage2 persists interest_score cleanly
+        updated = catalog.checkpoint_stage2(
+            "v2_photo.jpg",
+            ClassificationResult(
+                categories=("landscape_nature",),
+                scores={"landscape_nature": 0.42},
+                interest_score=0.84,
+                model_version="clip-vit-b32-int8:v1",
+            ),
+        )
+        assert updated.interest_score == pytest.approx(0.84)
+        assert updated.classification is not None
+        assert updated.classification.interest_score == pytest.approx(0.84)
+
+        # 3. checkpoint_analysis persists interest_score from PhotoAnalysis.classification
+        img_path = _save_jpeg(tmp_path / "mundane.jpg", (1920, 1200))
+        photo = Photo(
+            path=img_path,
+            rel_path="2026/mundane.jpg",
+            fingerprint=PhotoFingerprint(size=img_path.stat().st_size, mtime=200.0),
+        )
+        analysis = PhotoAnalysis(
+            photo=photo,
+            exif=ExifMetadata(width=1920, height=1200),
+            quality=QualityReport(width=1920, height=1200, luma=120.0, sharpness=250.0),
+            dhash=0x1234,
+            classification=ClassificationResult(
+                categories=(),
+                interest_score=0.18,
+                model_version="clip-vit-b32-int8:v1",
+            ),
+        )
+        saved = catalog.checkpoint_analysis(analysis)
+        assert saved.interest_score == pytest.approx(0.18)
+        reloaded = catalog.get("2026/mundane.jpg")
+        assert reloaded is not None
+        assert reloaded.interest_score == pytest.approx(0.18)

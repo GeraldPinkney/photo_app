@@ -23,6 +23,7 @@ class GoldenExample:
     rel_path: str
     expected_exclude: bool
     expected_category: str | None = None
+    expected_low_interest: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +56,20 @@ class ExclusionMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class InterestCalibrationSummary:
+    """Wall-worthiness / interest score summary across non-excluded golden examples."""
+
+    kept_count: int
+    kept_mean: float | None
+    low_interest_count: int
+    low_interest_mean: float | None
+    threshold: float | None = None
+    metrics: ExclusionMetrics | None = None
+    false_positives: tuple[str, ...] = ()
+    false_negatives: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """Summary of golden-set exclusion precision/recall and category confusion."""
 
@@ -67,6 +82,7 @@ class CalibrationReport:
     category_total: int
     category_correct: int
     category_confusion: Mapping[str, Mapping[str, int]]
+    interest_summary: InterestCalibrationSummary | None = None
 
     @property
     def category_accuracy(self) -> float:
@@ -112,6 +128,7 @@ def load_golden_set(path: Path) -> list[GoldenExample]:
                         rel_path=rel_path,
                         expected_exclude=_parse_bool(row.get("expected_exclude", "")),
                         expected_category=_clean_category(row.get("expected_category")),
+                        expected_low_interest=_parse_bool(row.get("expected_low_interest", "")),
                     )
                 )
         return examples
@@ -126,6 +143,7 @@ def load_golden_set(path: Path) -> list[GoldenExample]:
                 rel_path=str(item["rel_path"]).strip(),
                 expected_exclude=_parse_bool(item.get("expected_exclude", False)),
                 expected_category=_clean_category(item.get("expected_category")),
+                expected_low_interest=_parse_bool(item.get("expected_low_interest", False)),
             )
             for item in raw_items
             if isinstance(item, dict) and str(item.get("rel_path", "")).strip()
@@ -142,6 +160,7 @@ def evaluate_golden_set(
     categories: Sequence[str] = (),
     tags: Sequence[str] = (),
     exclusions: Sequence[str] = (),
+    min_interest_score: float | None = None,
 ) -> CalibrationReport:
     """Evaluate ``classifier`` against labeled local photos and compute summary metrics."""
     tp = fp = tn = fn = 0
@@ -152,6 +171,12 @@ def evaluate_golden_set(
     category_correct = 0
     confusion: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     evaluated = 0
+    kept_interest: list[float] = []
+    low_interest: list[float] = []
+    li_tp = li_fp = li_tn = li_fn = 0
+    li_fps: list[str] = []
+    li_fns: list[str] = []
+    saw_interest = False
 
     for example in examples:
         photo_path = photos_dir / example.rel_path
@@ -187,9 +212,45 @@ def evaluate_golden_set(
             if predicted_cat == example.expected_category:
                 category_correct += 1
 
+        if result.interest_score is not None and not example.expected_exclude:
+            saw_interest = True
+            score = result.interest_score
+            if example.expected_low_interest:
+                low_interest.append(score)
+            else:
+                kept_interest.append(score)
+            if min_interest_score is not None:
+                pred_low = score < min_interest_score
+                if example.expected_low_interest and pred_low:
+                    li_tp += 1
+                elif not example.expected_low_interest and pred_low:
+                    li_fp += 1
+                    li_fps.append(example.rel_path)
+                elif example.expected_low_interest and not pred_low:
+                    li_fn += 1
+                    li_fns.append(example.rel_path)
+                else:
+                    li_tn += 1
+
     frozen_confusion: dict[str, dict[str, int]] = {
         expected: dict(sorted(preds.items())) for expected, preds in sorted(confusion.items())
     }
+    interest_summary: InterestCalibrationSummary | None = None
+    if saw_interest:
+        interest_summary = InterestCalibrationSummary(
+            kept_count=len(kept_interest),
+            kept_mean=(sum(kept_interest) / len(kept_interest)) if kept_interest else None,
+            low_interest_count=len(low_interest),
+            low_interest_mean=(sum(low_interest) / len(low_interest)) if low_interest else None,
+            threshold=min_interest_score,
+            metrics=(
+                ExclusionMetrics(tp=li_tp, fp=li_fp, tn=li_tn, fn=li_fn)
+                if min_interest_score is not None
+                else None
+            ),
+            false_positives=tuple(li_fps),
+            false_negatives=tuple(li_fns),
+        )
     return CalibrationReport(
         model_version=classifier.model_version,
         total=evaluated,
@@ -200,6 +261,7 @@ def evaluate_golden_set(
         category_total=category_total,
         category_correct=category_correct,
         category_confusion=frozen_confusion,
+        interest_summary=interest_summary,
     )
 
 
@@ -230,4 +292,34 @@ def format_calibration_report(report: CalibrationReport) -> str:
         for expected, preds in report.category_confusion.items():
             pred_summary = ", ".join(f"{pred}={count}" for pred, count in preds.items())
             lines.append(f"  {expected}: {pred_summary}")
+    if report.interest_summary is not None:
+        summary = report.interest_summary
+        kept_desc = (
+            f"{summary.kept_mean:.2f} (n={summary.kept_count})"
+            if summary.kept_mean is not None
+            else "n=0"
+        )
+        low_desc = (
+            f"{summary.low_interest_mean:.2f} (n={summary.low_interest_count})"
+            if summary.low_interest_mean is not None
+            else "n=0"
+        )
+        lines.append(f"Wall-Worthiness — kept mean: {kept_desc} | mundane mean: {low_desc}")
+        if summary.threshold is not None and summary.metrics is not None:
+            lm = summary.metrics
+            lines.append(
+                f"Low-Interest Floor (< {summary.threshold:.2f}) — "
+                f"TP: {lm.tp} | FP: {lm.fp} | TN: {lm.tn} | FN: {lm.fn} | "
+                f"Precision: {lm.precision * 100:.1f}% | Recall: {lm.recall * 100:.1f}%"
+            )
+            if summary.false_positives:
+                lines.append(
+                    "Low-Interest False Positives (wall-worthy filtered): "
+                    + ", ".join(summary.false_positives)
+                )
+            if summary.false_negatives:
+                lines.append(
+                    "Low-Interest False Negatives (mundane kept): "
+                    + ", ".join(summary.false_negatives)
+                )
     return "\n".join(lines)

@@ -1172,3 +1172,132 @@ def test_cli_override_exclude_favorite_list_clear_and_publish_roundtrip(tmp_path
     )
     assert rc_unk == 2
     assert "does_not_exist.jpg" in err_unk.getvalue()
+
+
+def test_cli_publish_and_calibrate_wire_min_interest_score_and_models_build_embeddings(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    class _InterestFakeClassifier:
+        @property
+        def model_version(self) -> str:
+            return "fake-interest-v1"
+
+        def classify(
+            self,
+            photo: Photo,
+            *,
+            categories: Sequence[str] = (),
+            tags: Sequence[str] = (),
+            exclusions: Sequence[str] = (),
+        ) -> ClassificationResult:
+            name = photo.rel_path.lower()
+            if "receipt" in name and "receipt" in exclusions:
+                return ClassificationResult(
+                    exclusions=("receipt",),
+                    exclusion_scores={"receipt": 0.9},
+                    interest_score=0.10,
+                    model_version=self.model_version,
+                )
+            if "plant" in name:
+                return ClassificationResult(
+                    categories=(),
+                    interest_score=0.20,
+                    model_version=self.model_version,
+                )
+            top = categories[0] if categories else "landscape_nature"
+            return ClassificationResult(
+                categories=(top,),
+                scores={top: 0.85},
+                interest_score=0.88,
+                model_version=self.model_version,
+            )
+
+    lib_dir = tmp_path / "library"
+    _write_jpeg(lib_dir / "2026" / "beach.jpg", (1920, 1200), dt_original="2026:06:01 10:00:00")
+    _write_jpeg(
+        lib_dir / "2026" / "window_plant.jpg",
+        (1920, 1200),
+        dt_original="2026:06:02 10:00:00",
+        flip=True,
+    )
+    _write_jpeg(lib_dir / "2026" / "receipt.jpg", (1920, 1200), dt_original="2026:06:03 10:00:00")
+
+    db_path = tmp_path / "state" / "catalog.db"
+    out_dir = tmp_path / "out"
+    clf = _InterestFakeClassifier()
+
+    # 1. publish --min-interest-score filters mundane plant and receipt while keeping beach
+    out_pub = io.StringIO()
+    err_pub = io.StringIO()
+    rc_pub = run_cli(
+        [
+            "publish",
+            "--source-dir",
+            str(lib_dir),
+            "--catalog-db",
+            str(db_path),
+            "--output-dir",
+            str(out_dir),
+            "--min-slides",
+            "1",
+            "--labels",
+            "landscape_nature",
+            "--exclusions",
+            "receipt",
+            "--min-interest-score",
+            "0.45",
+        ],
+        classifier=clf,
+        stdout=out_pub,
+        stderr=err_pub,
+    )
+    assert rc_pub == 0
+    assert err_pub.getvalue() == ""
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    sources = [src for item in manifest["items"] for src in item["sources"]]
+    assert sources == ["2026/beach.jpg"]
+    assert manifest["selection"]["rejected"]["low_interest"] == 1
+
+    # 2. calibrate --min-interest-score prints wall-worthiness stats
+    golden = tmp_path / "golden.csv"
+    golden.write_text(
+        "rel_path,expected_exclude,expected_category,expected_low_interest\n"
+        "2026/beach.jpg,false,landscape_nature,false\n"
+        "2026/window_plant.jpg,false,,true\n"
+        "2026/receipt.jpg,true,,false\n",
+        encoding="utf-8",
+    )
+    out_cal = io.StringIO()
+    err_cal = io.StringIO()
+    rc_cal = run_cli(
+        [
+            "calibrate",
+            str(golden),
+            "--photos-dir",
+            str(lib_dir),
+            "--labels",
+            "landscape_nature",
+            "--exclusions",
+            "receipt",
+            "--min-interest-score",
+            "0.45",
+        ],
+        classifier=clf,
+        stdout=out_cal,
+        stderr=err_cal,
+    )
+    assert rc_cal == 0
+    assert err_cal.getvalue() == ""
+    assert "Wall-Worthiness" in out_cal.getvalue()
+    assert "0.45" in out_cal.getvalue()
+
+    # 3. `photo-app models build-embeddings` subcommand exists and parses cleanly
+    from photo_app.cli import build_models_parser
+
+    parsed = build_models_parser().parse_args(
+        ["build-embeddings", "--output", str(tmp_path / "bank.json")]
+    )
+    assert parsed.action == "build-embeddings"
+    assert parsed.output == tmp_path / "bank.json"

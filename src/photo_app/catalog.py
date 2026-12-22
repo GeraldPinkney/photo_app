@@ -30,7 +30,7 @@ from photo_app.models import (
     UserOverride,
 )
 
-CATALOG_SCHEMA_VERSION = 2
+CATALOG_SCHEMA_VERSION = 3
 DEFAULT_ANALYZER_VERSION = 1
 CACHE_MAX_LONG_SIDE = 1920
 CACHE_JPEG_QUALITY = 90
@@ -275,6 +275,7 @@ class CatalogEntry:
     latitude: float | None = None
     longitude: float | None = None
     location: str | None = None
+    interest_score: float | None = None
 
     @property
     def fingerprint(self) -> PhotoFingerprint:
@@ -292,6 +293,7 @@ class CatalogEntry:
             and not self.exclusions
             and not self.exclusion_scores
             and not self.excluded
+            and self.interest_score is None
         ):
             return None
         return ClassificationResult(
@@ -301,6 +303,7 @@ class CatalogEntry:
             exclusions=self.exclusions,
             exclusion_scores=dict(self.exclusion_scores),
             model_version=self.model_version,
+            interest_score=self.interest_score,
         )
 
 
@@ -369,6 +372,7 @@ def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:
     raw_lat = row["latitude"] if "latitude" in keys else None
     raw_lon = row["longitude"] if "longitude" in keys else None
     raw_loc = row["location"] if "location" in keys else None
+    raw_interest = row["interest_score"] if "interest_score" in keys else None
     return CatalogEntry(
         rel_path=str(row["rel_path"]),
         local_cache_name=row["local_cache_name"],
@@ -407,6 +411,7 @@ def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:
         latitude=float(raw_lat) if raw_lat is not None else None,
         longitude=float(raw_lon) if raw_lon is not None else None,
         location=str(raw_loc) if raw_loc else None,
+        interest_score=float(raw_interest) if raw_interest is not None else None,
     )
 
 
@@ -464,9 +469,14 @@ ALTER TABLE photos ADD COLUMN location TEXT;
 CREATE INDEX IF NOT EXISTS idx_photos_location ON photos (location);
 """
 
+_MIGRATION_V3_SQL = """
+ALTER TABLE photos ADD COLUMN interest_score REAL;
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_V1_SQL),
     (2, _MIGRATION_V2_SQL),
+    (3, _MIGRATION_V3_SQL),
 )
 
 
@@ -714,6 +724,7 @@ class PhotoCatalog:
         )
         excluded_int = 1 if (cls is not None and cls.is_excluded) else 0
         model_version = cls.model_version if cls is not None else None
+        interest_score = cls.interest_score if cls is not None else None
         now_iso = datetime.now(UTC).isoformat()
 
         with self._conn:
@@ -747,13 +758,14 @@ class PhotoCatalog:
                     exclusion_scores,
                     excluded,
                     model_version,
+                    interest_score,
                     latitude,
                     longitude,
                     location,
                     updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(rel_path) DO UPDATE SET
                     local_cache_name = excluded.local_cache_name,
@@ -782,6 +794,7 @@ class PhotoCatalog:
                     exclusion_scores = excluded.exclusion_scores,
                     excluded = excluded.excluded,
                     model_version = excluded.model_version,
+                    interest_score = excluded.interest_score,
                     latitude = excluded.latitude,
                     longitude = excluded.longitude,
                     location = excluded.location,
@@ -815,6 +828,7 @@ class PhotoCatalog:
                     exclusion_scores_json,
                     excluded_int,
                     model_version,
+                    interest_score,
                     latitude,
                     longitude,
                     cleaned_location,
@@ -844,6 +858,7 @@ class PhotoCatalog:
                     exclusion_scores = ?,
                     excluded = ?,
                     model_version = ?,
+                    interest_score = ?,
                     updated_at = ?
                 WHERE rel_path = ?
                 """,
@@ -855,6 +870,7 @@ class PhotoCatalog:
                     json.dumps(dict(classification.exclusion_scores), sort_keys=True),
                     1 if classification.is_excluded else 0,
                     classification.model_version,
+                    classification.interest_score,
                     now_iso,
                     rel_path,
                 ),
