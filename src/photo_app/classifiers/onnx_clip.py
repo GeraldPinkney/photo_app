@@ -90,10 +90,13 @@ class ScoringConfig:
     exclusion_min_score: float = 0.25
     exclusion_min_margin: float = 0.03
     max_categories: int | None = None
+    interest_temperature: float = 10.0
 
     def __post_init__(self) -> None:
         if self.max_categories is not None and self.max_categories <= 0:
             raise ValueError("max_categories must be positive when set")
+        if self.interest_temperature <= 0.0:
+            raise ValueError("interest_temperature must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,14 +365,19 @@ class PromptEmbeddingStore:
         canonical = self._lower_lookup.get(label.lower())
         return self._prototypes[canonical] if canonical is not None else None
 
-    def negative_anchors_for(self, exclusion_label: str) -> tuple[tuple[float, ...], ...]:
-        """Return per-exclusion and shared negative/personal-photo anchor embeddings."""
-        specific = self._exclusion_negative_anchors.get(exclusion_label)
+    def specific_negative_anchors_for(self, label: str) -> tuple[tuple[float, ...], ...]:
+        """Return only label-specific negative anchor embeddings (excluding shared anchors)."""
+        specific = self._exclusion_negative_anchors.get(label)
         if specific is None:
             for key, value in self._exclusion_negative_anchors.items():
-                if key.lower() == exclusion_label.lower():
+                if key.lower() == label.lower():
                     specific = value
                     break
+        return specific or ()
+
+    def negative_anchors_for(self, exclusion_label: str) -> tuple[tuple[float, ...], ...]:
+        """Return per-exclusion and shared negative/personal-photo anchor embeddings."""
+        specific = self.specific_negative_anchors_for(exclusion_label)
         if specific:
             return (*specific, *self._negative_anchors)
         return self._negative_anchors
@@ -744,6 +752,27 @@ class OnnxClipClassifier:
         triggered.sort(key=lambda item: (-item[0], item[1]))
         return tuple(label for _, label in triggered), raw_scores, margins
 
+    def score_interest(
+        self,
+        image_embedding: Sequence[float],
+        *,
+        label: str = "wall_worthy",
+    ) -> float | None:
+        """Compute a ``[0.0, 1.0]`` wall-worthiness score from ``image_embedding``."""
+        proto = self._embeddings.prototype_for(label)
+        if proto is None:
+            return None
+        pos_sim = cosine_similarity(image_embedding, proto)
+        neg_anchors = self._embeddings.specific_negative_anchors_for(label)
+        neg_sim = (
+            max(cosine_similarity(image_embedding, anchor) for anchor in neg_anchors)
+            if neg_anchors
+            else 0.0
+        )
+        margin = pos_sim - neg_sim
+        logit = max(-60.0, min(60.0, self._scoring_config.interest_temperature * margin))
+        return 1.0 / (1.0 + math.exp(-logit))
+
     def classify(
         self,
         photo: Photo,
@@ -784,6 +813,7 @@ class OnnxClipClassifier:
             image_embedding,
             exclusions,
         )
+        interest_score = self.score_interest(image_embedding)
 
         return ClassificationResult(
             categories=tuple(label for _, label in matched_categories),
@@ -792,4 +822,5 @@ class OnnxClipClassifier:
             exclusions=triggered_exclusions,
             exclusion_scores=exclusion_scores,
             model_version=self.model_version,
+            interest_score=interest_score,
         )

@@ -110,6 +110,7 @@ class ClassificationResult:
     exclusions: tuple[str, ...] = ()
     exclusion_scores: Mapping[str, float] = field(default_factory=dict)
     model_version: str | None = None
+    interest_score: float | None = None
 
     @property
     def is_excluded(self) -> bool:

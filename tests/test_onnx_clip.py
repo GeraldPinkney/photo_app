@@ -418,6 +418,7 @@ def test_core_modules_and_onnx_clip_have_no_top_level_onnxruntime_imports() -> N
         src_root / "pipeline.py",
         src_root / "catalog.py",
         src_root / "classifiers" / "onnx_clip.py",
+        src_root / "classifiers" / "prompts.py",
     ]
     forbidden = {"onnxruntime", "torch", "transformers", "timm"}
 
@@ -519,6 +520,130 @@ def test_onnx_image_encoder_lazy_session_and_edge_cases(
     )
     with pytest.raises(ValueError, match="dim"):
         wrong_dim_clf.embed_image(photo)
+
+
+def test_prompt_pack_builds_embedding_bank_and_scores_wall_worthiness_without_extra_vision_pass(
+    tmp_path: Path,
+) -> None:
+    from photo_app.classifiers.prompts import (
+        DEFAULT_PROMPT_PACK,
+        WALL_WORTHY_LABEL,
+        TextEncoder,
+        write_prompt_embedding_bank,
+    )
+
+    # 1. Default prompt pack includes required positive categories, expanded utilitarian exclusions,
+    # and contrastive wall-worthiness prompts.
+    assert set(DEFAULT_PROMPT_PACK.categories.keys()) >= {
+        "family_people",
+        "pets",
+        "landscape_nature",
+        "travel_architecture",
+        "celebration",
+    }
+    assert set(DEFAULT_PROMPT_PACK.exclusions.keys()) >= {
+        "receipt",
+        "document",
+        "screenshot",
+        "whiteboard",
+        "product_label",
+        "reference_snapshot",
+    }
+    assert DEFAULT_PROMPT_PACK.wall_worthy_positive
+    assert DEFAULT_PROMPT_PACK.wall_worthy_negative
+
+    # Deterministic 4-D fake text encoder:
+    # dim 0 = wall-worthy / positive photo, dim 1 = mundane snapshot,
+    # dim 2 = utilitarian clutter (receipt/spec plate/screenshot), dim 3 = baseline
+    class _FakeTextEncoder:
+        def encode_texts(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
+            vecs: list[tuple[float, ...]] = []
+            for text in texts:
+                low = text.lower()
+                if any(
+                    k in low
+                    for k in (
+                        "receipt",
+                        "invoice",
+                        "document",
+                        "screenshot",
+                        "whiteboard",
+                        "barcode",
+                        "serial",
+                        "spec",
+                        "meter",
+                        "reference",
+                        "reminder",
+                        "utilitarian",
+                        "wiring",
+                        "parking",
+                        "text",
+                        "screen",
+                        "price tag",
+                    )
+                ):
+                    vecs.append((0.0, 0.1, 0.99, 0.05))
+                elif any(
+                    k in low
+                    for k in ("mundane", "errand", "windowsill", "shelf", "clutter", "casual")
+                ):
+                    vecs.append((0.05, 0.99, 0.05, 0.05))
+                else:
+                    vecs.append((0.99, 0.05, 0.0, 0.05))
+            return vecs
+
+    encoder = _FakeTextEncoder()
+    assert isinstance(encoder, TextEncoder)
+
+    bank_path = write_prompt_embedding_bank(
+        DEFAULT_PROMPT_PACK,
+        encoder,
+        tmp_path / "prompt_bank.json",
+    )
+    store = PromptEmbeddingStore.load(bank_path)
+    assert WALL_WORTHY_LABEL in store.labels
+
+    photo_path = _write_solid_image(tmp_path / "sample.jpg", (32, 32), (100, 140, 180))
+    photo = Photo(path=photo_path, rel_path="sample.jpg")
+
+    # 2. Classify wall-worthy, mundane, and utilitarian embeddings — 1 vision pass per photo
+    fake_session = _FakeImageEncoder(
+        [
+            (0.99, 0.05, 0.0, 0.05),  # wall-worthy photo
+            (0.05, 0.99, 0.05, 0.05),  # mundane "plant in window" snapshot
+            (0.0, 0.1, 0.99, 0.05),  # receipt / spec plate
+        ]
+    )
+    clf = OnnxClipClassifier(
+        store,
+        session=fake_session,
+        preprocess_config=PreprocessConfig(image_size=8),
+    )
+
+    exclusions = tuple(DEFAULT_PROMPT_PACK.exclusions.keys())
+    categories = tuple(DEFAULT_PROMPT_PACK.categories.keys())
+
+    res_wall = clf.classify(photo, categories=categories, exclusions=exclusions)
+    res_mundane = clf.classify(photo, categories=categories, exclusions=exclusions)
+    res_clutter = clf.classify(photo, categories=categories, exclusions=exclusions)
+
+    assert len(fake_session.received_shapes) == 3  # exactly 1 vision forward pass per photo
+    assert res_wall.is_excluded is False
+    assert res_wall.interest_score is not None and res_wall.interest_score > 0.75
+    assert res_mundane.is_excluded is False
+    assert res_mundane.interest_score is not None and res_mundane.interest_score < 0.25
+    assert res_wall.interest_score > res_mundane.interest_score
+    assert res_clutter.is_excluded is True
+    assert set(res_clutter.exclusions) & {"receipt", "product_label", "screenshot"}
+
+    # 3. Prompt bank without wall_worthy yields interest_score=None (backwards compatibility)
+    plain_store = PromptEmbeddingStore.from_prompts({"family_people": [1.0, 0.0, 0.0, 0.0]})
+    plain_clf = OnnxClipClassifier(
+        plain_store,
+        session=_FakeImageEncoder([(1.0, 0.0, 0.0, 0.0)]),
+        preprocess_config=PreprocessConfig(image_size=8),
+    )
+    assert plain_clf.classify(photo, categories=("family_people",)).interest_score is None
 
 
 @pytest.mark.slow

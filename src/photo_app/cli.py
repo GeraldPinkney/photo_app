@@ -26,6 +26,13 @@ from photo_app.classifiers.onnx_clip import (
     fetch_model_artifact,
     verify_sha256,
 )
+from photo_app.classifiers.prompts import (
+    DEFAULT_HF_CLIP_TEXT_MODEL,
+    DEFAULT_PROMPT_PACK,
+    TransformersClipTextEncoder,
+    write_prompt_embedding_bank,
+)
+from photo_app.curator import CurationConfig
 from photo_app.dedup_calibration import (
     DEFAULT_BASELINE_SETTING,
     DEFAULT_COMPARE_SETTING,
@@ -183,6 +190,26 @@ def build_models_parser() -> argparse.ArgumentParser:
         default=Path("models"),
         help="Directory containing local model files (default: models/).",
     )
+
+    build_p = sub.add_parser(
+        "build-embeddings",
+        help="Generate the curated CLIP prompt-embedding JSON bank offline.",
+    )
+    build_p.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Output path for the generated prompt-embedding JSON bank.",
+    )
+    build_p.add_argument(
+        "--hf-model",
+        type=str,
+        default=DEFAULT_HF_CLIP_TEXT_MODEL,
+        help=(
+            f"Hugging Face CLIP text model ID matching the vision tower "
+            f"(default: {DEFAULT_HF_CLIP_TEXT_MODEL})."
+        ),
+    )
     return parser
 
 
@@ -220,6 +247,12 @@ def build_calibrate_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="CSV",
         help="Comma-separated semantic exclusion labels.",
+    )
+    parser.add_argument(
+        "--min-interest-score",
+        type=float,
+        default=None,
+        help="Optional wall-worthiness floor in [0.0, 1.0] to evaluate on mundane examples.",
     )
     _add_onnx_arguments(parser)
     return parser
@@ -470,6 +503,19 @@ def _run_models_cli(argv: Sequence[str], *, out: TextIO, err: TextIO) -> int:
                 all_ok = False
         return 0 if all_ok else 1
 
+    if args.action == "build-embeddings":
+        try:
+            encoder = TransformersClipTextEncoder(args.hf_model)
+            dest = write_prompt_embedding_bank(DEFAULT_PROMPT_PACK, encoder, args.output)
+        except Exception as exc:
+            err.write(f"Error: failed to build prompt embeddings: {exc}\n")
+            return 1
+        out.write(
+            f"Wrote prompt embeddings ({DEFAULT_PROMPT_PACK.model_name}:"
+            f"{DEFAULT_PROMPT_PACK.prompt_version}) to {dest}\n"
+        )
+        return 0
+
     return 2
 
 
@@ -495,6 +541,9 @@ def _run_calibrate_cli(
             "Error: calibrate requires --onnx-model and --embeddings (or an injected classifier).\n"
         )
         return 2
+    if args.min_interest_score is not None and not (0.0 <= args.min_interest_score <= 1.0):
+        err.write("Error: --min-interest-score must be in [0.0, 1.0].\n")
+        return 2
 
     try:
         examples = load_golden_set(args.golden_file)
@@ -509,6 +558,7 @@ def _run_calibrate_cli(
         categories=parse_csv_labels(args.labels),
         tags=parse_csv_labels(args.tags),
         exclusions=parse_csv_labels(args.exclusions),
+        min_interest_score=args.min_interest_score,
     )
     out.write(format_calibration_report(report) + "\n")
     return 0
@@ -852,6 +902,14 @@ def build_publish_parser() -> argparse.ArgumentParser:
         "--exclusions", action="append", metavar="CSV", help="Semantic exclusion labels."
     )
     parser.add_argument(
+        "--min-interest-score",
+        type=float,
+        default=None,
+        help=(
+            "Optional wall-worthiness floor in [0.0, 1.0] below which Stage 2 photos are filtered."
+        ),
+    )
+    parser.add_argument(
         "--allow-unclassified-filters",
         action="store_true",
         help=(
@@ -898,6 +956,14 @@ def _run_publish_cli(
     )
     if filter_rc is not None:
         return filter_rc
+    if args.min_interest_score is not None and not (0.0 <= args.min_interest_score <= 1.0):
+        err.write("Error: --min-interest-score must be in [0.0, 1.0].\n")
+        return 2
+    curation_config = (
+        CurationConfig(min_interest_score=args.min_interest_score)
+        if args.min_interest_score is not None
+        else None
+    )
 
     remote_target: RemoteTarget | None = None
     if args.remote_target:
@@ -940,6 +1006,7 @@ def _run_publish_cli(
                 categories=categories,
                 tags=tags,
                 exclusions=exclusions,
+                curation_config=curation_config,
                 remote_target=remote_target,
                 dry_run=args.dry_run,
                 min_slides=args.min_slides,
@@ -1084,7 +1151,10 @@ def run_cli(
     if (
         raw_argv
         and raw_argv[0] == "models"
-        and (len(raw_argv) == 1 or raw_argv[1] in ("list", "fetch", "verify", "-h", "--help"))
+        and (
+            len(raw_argv) == 1
+            or raw_argv[1] in ("list", "fetch", "verify", "build-embeddings", "-h", "--help")
+        )
     ):
         return _run_models_cli(raw_argv[1:], out=out, err=err)
     if raw_argv and raw_argv[0] == "calibrate":

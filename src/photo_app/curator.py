@@ -43,6 +43,16 @@ DEFAULT_RECENCY_HALF_LIFE_DAYS = 548
 DEFAULT_ON_THIS_MONTH_PEAK = 1.6
 DEFAULT_ON_THIS_MONTH_SIGMA_DAYS = 10.0
 DEFAULT_DAY_ORDER_BUCKETS = 5
+DEFAULT_EXCLUDED_LABELS: frozenset[str] = frozenset(
+    {"receipt", "document", "screenshot", "whiteboard", "product_label", "reference_snapshot"}
+)
+DEFAULT_CATEGORY_WEIGHTS: Mapping[str, float] = {
+    "family_people": 1.25,
+    "celebration": 1.20,
+    "pets": 1.15,
+    "landscape_nature": 1.10,
+    "travel_architecture": 1.10,
+}
 _EARTH_RADIUS_KM = 6371.0088
 
 
@@ -66,10 +76,12 @@ class CurationConfig:
     on_this_month_peak: float = DEFAULT_ON_THIS_MONTH_PEAK
     on_this_month_sigma_days: float = DEFAULT_ON_THIS_MONTH_SIGMA_DAYS
     day_order_buckets: int = DEFAULT_DAY_ORDER_BUCKETS
-    excluded_labels: frozenset[str] = field(
-        default_factory=lambda: frozenset({"receipt", "document", "screenshot", "whiteboard"})
+    excluded_labels: frozenset[str] = field(default_factory=lambda: DEFAULT_EXCLUDED_LABELS)
+    category_weights: Mapping[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_CATEGORY_WEIGHTS)
     )
-    category_weights: Mapping[str, float] = field(default_factory=dict)
+    interest_weight: float = 1.0
+    min_interest_score: float | None = None
     favorite_boost: float = 1.5
     rotation_cooldown_days: int = 7
     recently_shown_penalty: float = 0.7
@@ -98,6 +110,10 @@ class CurationConfig:
             raise ValueError("recency_half_life_days must be positive")
         if self.day_order_buckets <= 0:
             raise ValueError("day_order_buckets must be positive")
+        if self.interest_weight < 0.0:
+            raise ValueError("interest_weight must be non-negative")
+        if self.min_interest_score is not None and not (0.0 <= self.min_interest_score <= 1.0):
+            raise ValueError("min_interest_score must be in [0.0, 1.0]")
         if self.favorite_boost <= 0.0:
             raise ValueError("favorite_boost must be positive")
         if self.recently_shown_penalty <= 0.0:
@@ -118,6 +134,7 @@ class CuratorCandidate:
     categories: tuple[str, ...] = ()
     exclusions: tuple[str, ...] = ()
     excluded: bool = False
+    interest_score: float | None = None
     user_override: UserOverride | None = None
     last_shown_at: datetime | None = None
     show_count: int = 0
@@ -155,6 +172,7 @@ class CuratorCandidate:
             categories=entry.categories,
             exclusions=entry.exclusions,
             excluded=entry.excluded,
+            interest_score=entry.interest_score,
             user_override=entry.user_override,
             last_shown_at=entry.last_shown_at,
             show_count=entry.show_count,
@@ -224,6 +242,12 @@ def _category_multiplier(
     return max(matched) if matched else 1.0
 
 
+def _interest_multiplier(interest_score: float | None, weight: float) -> float:
+    if interest_score is None or weight <= 0.0:
+        return 1.0
+    return max(0.1, 1.0 + weight * (interest_score - 0.5))
+
+
 def _rotation_term(
     last_shown_at: datetime | None,
     today: date,
@@ -260,6 +284,7 @@ def score_candidate(
         sigma_days=config.on_this_month_sigma_days,
     )
     cat_boost = _category_multiplier(candidate.categories, config.category_weights)
+    interest_boost = _interest_multiplier(candidate.interest_score, config.interest_weight)
     fav_boost = config.favorite_boost if candidate.user_override == "favorite" else 1.0
     rotation = _rotation_term(
         candidate.last_shown_at,
@@ -267,7 +292,16 @@ def score_candidate(
         cooldown_days=config.rotation_cooldown_days,
         penalty=config.recently_shown_penalty,
     )
-    return recency * sharpness_weight * exposure * anniversary * cat_boost * fav_boost * rotation
+    return (
+        recency
+        * sharpness_weight
+        * exposure
+        * anniversary
+        * cat_boost
+        * interest_boost
+        * fav_boost
+        * rotation
+    )
 
 
 def _is_semantically_excluded(candidate: CuratorCandidate, config: CurationConfig) -> bool:
@@ -666,6 +700,7 @@ def select_slides(
         "screenshot": 0,
         "user_excluded": 0,
         "semantic_excluded": 0,
+        "low_interest": 0,
         "duplicate": 0,
         "day_ceiling": 0,
         "month_share": 0,
@@ -689,6 +724,14 @@ def select_slides(
             continue
         if _is_semantically_excluded(cand, config):
             rejected["semantic_excluded"] += 1
+            continue
+        if (
+            config.min_interest_score is not None
+            and cand.interest_score is not None
+            and cand.user_override != "favorite"
+            and cand.interest_score < config.min_interest_score
+        ):
+            rejected["low_interest"] += 1
             continue
         admitted.append(cand)
 

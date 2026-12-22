@@ -34,6 +34,7 @@ def _cand(
     categories: tuple[str, ...] = (),
     exclusions: tuple[str, ...] = (),
     excluded: bool = False,
+    interest_score: float | None = None,
     user_override: str | None = None,
     last_shown_at: datetime | None = None,
     show_count: int = 0,
@@ -53,6 +54,7 @@ def _cand(
         categories=categories,
         exclusions=exclusions,
         excluded=excluded,
+        interest_score=interest_score,
         user_override=user_override,  # type: ignore[arg-type]
         last_shown_at=last_shown_at,
         show_count=show_count,
@@ -1024,6 +1026,109 @@ def test_cross_year_pairing_requires_visual_similarity_embeddings() -> None:
     assert len(sel_similar.slides) == 1
     assert sel_similar.slides[0].kind == "pair"
     assert sel_similar.slides[0].names == ("2025/09/sunset.jpg", "2026/11/kitchen.jpg")
+
+
+def test_curator_filters_utilitarian_exclusions_and_demotes_or_filters_mundane_snapshots() -> None:
+    today = date(2026, 6, 20)
+    captured = datetime(2026, 6, 10, 12, 0, 0)
+
+    # 1. Default CurationConfig excludes expanded utilitarian labels (receipt, product_label, etc.)
+    utilitarian = [
+        _cand("receipt.jpg", captured_at=captured, dhash=0x0001, exclusions=("receipt",)),
+        _cand(
+            "battery_plate.jpg",
+            captured_at=captured,
+            dhash=0x00FF,
+            exclusions=("product_label",),
+        ),
+        _cand("screen.jpg", captured_at=captured, dhash=0x0F0F, exclusions=("screenshot",)),
+        _cand(
+            "meter.jpg",
+            captured_at=captured,
+            dhash=0xF0F0,
+            exclusions=("reference_snapshot",),
+        ),
+        _cand(
+            "garden_scenic.jpg",
+            captured_at=captured,
+            dhash=0xFFFF,
+            categories=("landscape_nature",),
+            interest_score=0.88,
+        ),
+    ]
+    sel_util = select_slides(utilitarian, today=today)
+    assert [s.key for s in sel_util.slides] == ["garden_scenic.jpg"]
+    assert sel_util.rejected["semantic_excluded"] == 4
+
+    # 2. Mundane low-interest snapshot is demoted below wall-worthy photo of similar subject,
+    # survives when min_interest_score is None, and is filtered when below min_interest_score
+    # (unless boosted by user_override="favorite").
+    scenic_plant = _cand(
+        "botanical_garden.jpg",
+        captured_at=captured,
+        dhash=0x1111,
+        interest_score=0.86,
+    )
+    window_plant = _cand(
+        "window_plant.jpg",
+        captured_at=captured,
+        dhash=0xEEEE,
+        interest_score=0.14,
+    )
+    fav_window_plant = _cand(
+        "fav_window_plant.jpg",
+        captured_at=captured,
+        dhash=0xAAAA,
+        interest_score=0.14,
+        user_override="favorite",
+    )
+
+    score_scenic = score_candidate(scenic_plant, today=today, sharpness_weight=1.0)
+    score_mundane = score_candidate(window_plant, today=today, sharpness_weight=1.0)
+    assert score_scenic > score_mundane
+
+    sel_soft = select_slides([scenic_plant, window_plant], today=today)
+    assert {s.key for s in sel_soft.slides} == {"botanical_garden.jpg", "window_plant.jpg"}
+    scores_by_key = {s.key: s.score for s in sel_soft.slides}
+    assert scores_by_key["botanical_garden.jpg"] > scores_by_key["window_plant.jpg"]
+
+    sel_floor = select_slides(
+        [scenic_plant, window_plant, fav_window_plant],
+        today=today,
+        config=CurationConfig(min_interest_score=0.40),
+    )
+    assert {s.key for s in sel_floor.slides} == {"botanical_garden.jpg", "fav_window_plant.jpg"}
+    assert sel_floor.rejected["low_interest"] == 1
+
+    # 3. Positive category weights boost wall-worthy categories
+    family_photo = _cand(
+        "family.jpg",
+        captured_at=captured,
+        dhash=0x2222,
+        categories=("family_people",),
+        interest_score=0.5,
+    )
+    uncat_photo = _cand(
+        "uncat.jpg",
+        captured_at=captured,
+        dhash=0x4444,
+        categories=(),
+        interest_score=0.5,
+    )
+    assert score_candidate(family_photo, today=today, sharpness_weight=1.0) > score_candidate(
+        uncat_photo, today=today, sharpness_weight=1.0
+    )
+
+    # 4. Stage 2 disabled (interest_score=None, no categories/exclusions): identical to baseline
+    plain_a = _cand("plain_a.jpg", captured_at=captured, dhash=0x1234)
+    assert score_candidate(plain_a, today=today, sharpness_weight=1.0) == pytest.approx(
+        score_candidate(
+            plain_a,
+            today=today,
+            sharpness_weight=1.0,
+            config=CurationConfig(category_weights={}, interest_weight=0.0),
+        )
+    )
 
 
 def test_curator_and_renderer_have_no_cli_or_ml_imports() -> None:
