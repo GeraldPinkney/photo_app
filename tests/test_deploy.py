@@ -385,6 +385,19 @@ def test_systemd_units_schedule_0315_london_with_random_delay() -> None:
     assert "Persistent=true" in timer_text
 
 
+def _has_docker_compose_v2(docker_bin: str) -> bool:
+    try:
+        probe = subprocess.run(
+            [docker_bin, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return probe.returncode == 0
+
+
 def test_docker_compose_override_validates_without_hardcoded_secrets(tmp_path: Path) -> None:
     assert COMPOSE_BASE.is_file()
     assert COMPOSE_OVERRIDE.is_file()
@@ -401,6 +414,8 @@ def test_docker_compose_override_validates_without_hardcoded_secrets(tmp_path: P
     docker_bin = shutil.which("docker")
     if docker_bin is None:
         pytest.skip("docker CLI not installed in test environment")
+    if not _has_docker_compose_v2(docker_bin):
+        pytest.skip("docker compose v2 plugin not installed in test environment")
 
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -440,3 +455,50 @@ def test_docker_compose_override_validates_without_hardcoded_secrets(tmp_path: P
     assert str(REPO_ROOT / "data") in res.stdout
     assert "hermes@192.168.178.56:~/.local/share/kitchen-display/photos" in res.stdout
     assert "http://192.168.178.56:8788/photos/manifest.json" in res.stdout
+
+
+def test_docker_compose_override_skips_when_compose_plugin_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def _fake_run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        if args[1:] == ["compose", "version"]:
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=1,
+                stdout="",
+                stderr="docker: unknown command: docker compose\n",
+            )
+        raise AssertionError(f"Unexpected docker invocation: {args!r}")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    assert _has_docker_compose_v2("/usr/bin/docker") is False
+    with pytest.raises(pytest.skip.Exception, match="compose v2"):
+        test_docker_compose_override_validates_without_hardcoded_secrets(tmp_path)
+    assert calls == [
+        ["/usr/bin/docker", "compose", "version"],
+        ["/usr/bin/docker", "compose", "version"],
+    ]
+
+    # Verify positive detection and OSError handling
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **_kwargs: subprocess.CompletedProcess(
+            args=args, returncode=0, stdout="Docker Compose version v2.32.0\n", stderr=""
+        ),
+    )
+    assert _has_docker_compose_v2("/usr/bin/docker") is True
+
+    def _raise_oserror(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    assert _has_docker_compose_v2("/usr/bin/docker") is False
