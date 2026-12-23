@@ -54,7 +54,9 @@ def cache_name(rel_path: str) -> str:
     """Return a flat, collision-resistant cached JPEG filename for ``rel_path``."""
     _validate_rel_path(rel_path)
     digest = hashlib.sha1(rel_path.encode("utf-8")).hexdigest()[:10]
-    stem = PurePosixPath(rel_path).stem
+    name = PurePosixPath(rel_path).name
+    head, dot, _ = name.rpartition(".")
+    stem = head if (dot and head) else name
     safe_stem = _SAFE_STEM_RE.sub("_", stem).strip("._") or "photo"
     return f"{digest}-{safe_stem}.jpg"
 
