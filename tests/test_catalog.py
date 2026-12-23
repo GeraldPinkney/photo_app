@@ -121,9 +121,15 @@ def test_cache_name_is_deterministic_collision_resistant_and_sanitized() -> None
     assert name_a.endswith("-IMG_001_copy.jpg")
     assert len(name_a.split("-", 1)[0]) == 10
 
-    # Purely punctuation stem falls back to "photo".
-    fallback = cache_name("album/...jpg")
-    assert fallback.endswith("-photo.jpg")
+    # Purely punctuation / dot-only stems fall back to "photo" consistently across Python 3.12-3.14.
+    for punctuation_path in ("album/...jpg", "album/..jpg", "album/....png", "album/!!!.jpg"):
+        assert cache_name(punctuation_path).endswith("-photo.jpg")
+
+    # Multi-dot, hidden dotfile, and extensionless names keep Python 3.12 stem semantics.
+    assert cache_name("album/a.b.c.jpg").endswith("-a.b.c.jpg")
+    assert cache_name("album/.hidden.jpg").endswith("-hidden.jpg")
+    assert cache_name("album/.hidden").endswith("-hidden.jpg")
+    assert cache_name("album/noext").endswith("-noext.jpg")
 
 
 @pytest.mark.parametrize(
