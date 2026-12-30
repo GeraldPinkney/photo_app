@@ -70,7 +70,7 @@ class AdmissionConfig:
     screenshot_aspect_tolerance: float = 0.01
 
 
-DEFAULT_DEDUP_MAX_HAMMING = 8
+DEFAULT_DEDUP_MAX_HAMMING = 12
 DEFAULT_DEDUP_MAX_GAP_SECONDS = 90.0
 DEFAULT_MIN_SMILE_RATIO = 0.6
 

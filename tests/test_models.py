@@ -137,7 +137,7 @@ def test_stage1_models_defaults_and_properties() -> None:
     assert admission.screenshot_min_luma == pytest.approx(235.0)
 
     dedup = DeduplicationConfig()
-    assert dedup.max_hamming == 8
+    assert dedup.max_hamming == 12
     assert dedup.max_gap_seconds == pytest.approx(90.0)
 
     with pytest.raises(FrozenInstanceError):
