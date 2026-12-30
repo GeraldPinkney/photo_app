@@ -208,4 +208,7 @@ class TransformersClipTextEncoder:
         inputs = processor(text=list(texts), return_tensors="pt", padding=True, truncation=True)
         with torch.no_grad():
             features = model.get_text_features(**inputs)
+        if not isinstance(features, torch.Tensor):
+            text_embeds = getattr(features, "text_embeds", None)
+            features = text_embeds if text_embeds is not None else features.pooler_output
         return [tuple(float(v) for v in row) for row in features.cpu().tolist()]
