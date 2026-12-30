@@ -97,7 +97,7 @@ def _write_textured_jpeg(
 
 def test_default_dedup_constants_exposed_in_models_and_curator() -> None:
     cfg = DeduplicationConfig()
-    assert cfg.max_hamming == DEFAULT_DEDUP_MAX_HAMMING == 8
+    assert cfg.max_hamming == DEFAULT_DEDUP_MAX_HAMMING == 12
     assert cfg.max_gap_seconds == pytest.approx(DEFAULT_DEDUP_MAX_GAP_SECONDS)
     assert CURATOR_DEDUP_HAMMING == DEFAULT_DEDUP_MAX_HAMMING
     assert CURATOR_DEDUP_GAP == DEFAULT_DEDUP_MAX_GAP_SECONDS

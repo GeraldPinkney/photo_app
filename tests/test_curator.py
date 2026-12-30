@@ -1078,7 +1078,7 @@ def test_curator_filters_utilitarian_exclusions_and_demotes_or_filters_mundane_s
     fav_window_plant = _cand(
         "fav_window_plant.jpg",
         captured_at=captured,
-        dhash=0xAAAA,
+        dhash=0xFFFF_0000_AAAA_5555,
         interest_score=0.14,
         user_override="favorite",
     )
