@@ -646,6 +646,131 @@ def test_prompt_pack_builds_embedding_bank_and_scores_wall_worthiness_without_ex
     assert plain_clf.classify(photo, categories=("family_people",)).interest_score is None
 
 
+def test_transformers_clip_text_encoder_handles_tensor_and_model_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from photo_app.classifiers.prompts import TransformersClipTextEncoder
+
+    class _FakeTensor:
+        def __init__(self, rows: list[list[float]]) -> None:
+            self._rows = rows
+
+        def __bool__(self) -> bool:
+            raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def tolist(self) -> list[list[float]]:
+            return self._rows
+
+    class _FakeModelOutput:
+        def __init__(
+            self,
+            *,
+            text_embeds: _FakeTensor | None = None,
+            pooler_output: _FakeTensor | None = None,
+        ) -> None:
+            self.text_embeds = text_embeds
+            self.pooler_output = pooler_output
+
+    class _FakeNoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_torch = types.SimpleNamespace(Tensor=_FakeTensor, no_grad=_FakeNoGrad)
+    returned_output: list[Any] = []
+
+    class _FakeProcessor:
+        @classmethod
+        def from_pretrained(cls, model_id: str) -> _FakeProcessor:
+            return cls()
+
+        def __call__(self, **kwargs: Any) -> dict[str, Any]:
+            return {"input_ids": [[1, 2, 3]]}
+
+    class _FakeModel:
+        @classmethod
+        def from_pretrained(cls, model_id: str) -> _FakeModel:
+            return cls()
+
+        def eval(self) -> None:
+            return None
+
+        def get_text_features(self, **kwargs: Any) -> Any:
+            return returned_output[0]
+
+    fake_transformers = types.SimpleNamespace(
+        CLIPProcessor=_FakeProcessor,
+        CLIPModel=_FakeModel,
+    )
+
+    real_import_module = __import__("importlib").import_module
+
+    def _fake_import(name: str, package: str | None = None) -> Any:
+        if name == "torch":
+            return fake_torch
+        if name == "transformers":
+            return fake_transformers
+        return real_import_module(name, package)
+
+    monkeypatch.setattr("photo_app.classifiers.prompts.importlib.import_module", _fake_import)
+
+    encoder = TransformersClipTextEncoder("fake/clip")
+
+    # transformers 4.x: returns Tensor directly
+    returned_output[:] = [_FakeTensor([[1.0, 2.0], [3.0, 4.0]])]
+    assert encoder.encode_texts(["a", "b"]) == [(1.0, 2.0), (3.0, 4.0)]
+
+    # transformers 5.x: returns ModelOutput with pooler_output
+    returned_output[:] = [_FakeModelOutput(pooler_output=_FakeTensor([[5.0, 6.0]]))]
+    assert encoder.encode_texts(["a"]) == [(5.0, 6.0)]
+
+    # ModelOutput with text_embeds (must not evaluate Tensor truthiness)
+    returned_output[:] = [_FakeModelOutput(text_embeds=_FakeTensor([[7.0, 8.0]]))]
+    assert encoder.encode_texts(["a"]) == [(7.0, 8.0)]
+
+
+def test_onnx_clip_classifier_model_version_deduplicates_model_prefix() -> None:
+    session = _FakeImageEncoder([(1.0, 0.0)])
+
+    prefixed_store = PromptEmbeddingStore.from_prompts(
+        {"family_people": [1.0, 0.0]},
+        model_version="clip-vit-b32-int8:wall-worthy-v1",
+    )
+    prefixed_clf = OnnxClipClassifier(
+        prefixed_store,
+        session=session,
+        model_name="clip-vit-b32-int8",
+    )
+    assert prefixed_clf.model_version == "clip-vit-b32-int8:wall-worthy-v1"
+
+    plain_store = PromptEmbeddingStore.from_prompts(
+        {"family_people": [1.0, 0.0]},
+        model_version="wall-worthy-v1",
+    )
+    plain_clf = OnnxClipClassifier(
+        plain_store,
+        session=session,
+        model_name="clip-vit-b32-int8",
+    )
+    assert plain_clf.model_version == "clip-vit-b32-int8:wall-worthy-v1"
+
+    other_store = PromptEmbeddingStore.from_prompts(
+        {"family_people": [1.0, 0.0]},
+        model_version="other-model:v1",
+    )
+    other_clf = OnnxClipClassifier(
+        other_store,
+        session=session,
+        model_name="clip-vit-b32-int8",
+    )
+    assert other_clf.model_version == "clip-vit-b32-int8:other-model:v1"
+
+
 @pytest.mark.slow
 @pytest.mark.onnx
 def test_real_onnx_runtime_smoke_opt_in() -> None:

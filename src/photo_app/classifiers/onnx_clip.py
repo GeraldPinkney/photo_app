@@ -694,7 +694,10 @@ class OnnxClipClassifier:
     @property
     def model_version(self) -> str:
         """Combined identifier for the vision model and precomputed prompt bank."""
-        return f"{self._model_name}:{self._embeddings.model_version}"
+        prefix = f"{self._model_name}:"
+        if self._embeddings.model_version.startswith(prefix):
+            return self._embeddings.model_version
+        return f"{prefix}{self._embeddings.model_version}"
 
     def resolve_image_path(self, photo: Photo) -> Path:
         """Prefer a valid normalized 1920 px cached JPEG when ``cache`` is configured."""
