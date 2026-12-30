@@ -18,6 +18,7 @@ from photo_app.catalog import CatalogEntry
 from photo_app.models import (
     DEFAULT_DEDUP_MAX_GAP_SECONDS,
     DEFAULT_DEDUP_MAX_HAMMING,
+    DEFAULT_MIN_SMILE_RATIO,
     AdmissionConfig,
     DeduplicationConfig,
     UserOverride,
@@ -82,6 +83,7 @@ class CurationConfig:
     )
     interest_weight: float = 1.0
     min_interest_score: float | None = None
+    min_smile_ratio: float | None = DEFAULT_MIN_SMILE_RATIO
     favorite_boost: float = 1.5
     rotation_cooldown_days: int = 7
     recently_shown_penalty: float = 0.7
@@ -114,6 +116,8 @@ class CurationConfig:
             raise ValueError("interest_weight must be non-negative")
         if self.min_interest_score is not None and not (0.0 <= self.min_interest_score <= 1.0):
             raise ValueError("min_interest_score must be in [0.0, 1.0]")
+        if self.min_smile_ratio is not None and not (0.0 <= self.min_smile_ratio < 1.0):
+            raise ValueError("min_smile_ratio must be in [0.0, 1.0)")
         if self.favorite_boost <= 0.0:
             raise ValueError("favorite_boost must be positive")
         if self.recently_shown_penalty <= 0.0:
@@ -142,6 +146,8 @@ class CuratorCandidate:
     latitude: float | None = None
     longitude: float | None = None
     location: str | None = None
+    face_count: int | None = None
+    smiling_count: int | None = None
 
     @property
     def aspect(self) -> float:
@@ -179,6 +185,8 @@ class CuratorCandidate:
             latitude=entry.latitude,
             longitude=entry.longitude,
             location=entry.location,
+            face_count=entry.face_count,
+            smiling_count=entry.smiling_count,
         )
 
 
@@ -701,6 +709,7 @@ def select_slides(
         "user_excluded": 0,
         "semantic_excluded": 0,
         "low_interest": 0,
+        "low_smile_ratio": 0,
         "duplicate": 0,
         "day_ceiling": 0,
         "month_share": 0,
@@ -732,6 +741,16 @@ def select_slides(
             and cand.interest_score < config.min_interest_score
         ):
             rejected["low_interest"] += 1
+            continue
+        if (
+            config.min_smile_ratio is not None
+            and cand.user_override != "favorite"
+            and cand.face_count is not None
+            and cand.face_count > 0
+            and cand.smiling_count is not None
+            and (cand.smiling_count / cand.face_count) <= config.min_smile_ratio
+        ):
+            rejected["low_smile_ratio"] += 1
             continue
         admitted.append(cand)
 

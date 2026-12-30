@@ -18,6 +18,12 @@ from photo_app.analyzers.exif import (
     register_heif_opener,
     to_rgb,
 )
+from photo_app.analyzers.faces import (
+    FaceBox,
+    FaceSmileAnalyzer,
+    OnnxFaceSmileAnalyzer,
+    OnnxFaceSmileConfig,
+)
 from photo_app.analyzers.location import (
     LocationResolver,
     NullLocationResolver,
@@ -38,9 +44,13 @@ __all__ = [
     "DEFAULT_ADMISSION_CONFIG",
     "DEFAULT_DEDUPLICATION_CONFIG",
     "BurstCandidate",
+    "FaceBox",
+    "FaceSmileAnalyzer",
     "LocationResolver",
     "NullLocationResolver",
     "OfflineCityLocationResolver",
+    "OnnxFaceSmileAnalyzer",
+    "OnnxFaceSmileConfig",
     "admission_reject",
     "analyze_quality",
     "cluster",

@@ -72,6 +72,7 @@ class AdmissionConfig:
 
 DEFAULT_DEDUP_MAX_HAMMING = 8
 DEFAULT_DEDUP_MAX_GAP_SECONDS = 90.0
+DEFAULT_MIN_SMILE_RATIO = 0.6
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,38 @@ class ClassificationResult:
 
 
 @dataclass(frozen=True, slots=True)
+class FaceSummary:
+    """Per-photo detected face and smiling counts for people-photo curation gating."""
+
+    face_count: int
+    smiling_count: int
+    backend_version: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.face_count < 0:
+            raise ValueError("face_count must be non-negative")
+        if self.smiling_count < 0:
+            raise ValueError("smiling_count must be non-negative")
+        if self.smiling_count > self.face_count:
+            raise ValueError(
+                f"smiling_count ({self.smiling_count}) cannot exceed face_count ({self.face_count})"
+            )
+
+    @property
+    def smile_ratio(self) -> float | None:
+        """Return ``smiling_count / face_count``, or ``None`` when no faces were detected."""
+        if self.face_count == 0:
+            return None
+        return self.smiling_count / self.face_count
+
+    def passes_smile_threshold(self, min_ratio: float = DEFAULT_MIN_SMILE_RATIO) -> bool:
+        """Return True when no faces exist or strictly more than ``min_ratio`` are smiling."""
+        if self.face_count == 0:
+            return True
+        return (self.smiling_count / self.face_count) > min_ratio
+
+
+@dataclass(frozen=True, slots=True)
 class PhotoAnalysis:
     """Aggregated analysis output for a single photo across pipeline stages."""
 
@@ -134,4 +167,5 @@ class PhotoAnalysis:
     dhash: int | None = None
     cluster_id: int | None = None
     is_cluster_representative: bool = True
+    faces: FaceSummary | None = None
     error: str | None = None

@@ -49,7 +49,7 @@ from photo_app.dedup_calibration import (
     report_to_dict,
     sweep_dedup_settings,
 )
-from photo_app.models import ClassificationResult, PhotoAnalysis
+from photo_app.models import DEFAULT_MIN_SMILE_RATIO, ClassificationResult, PhotoAnalysis
 from photo_app.pipeline import PhotoPipeline
 from photo_app.publishers import DEFAULT_MIN_SLIDES, RemoteTarget, sync_and_publish
 from photo_app.sources import (
@@ -910,6 +910,20 @@ def build_publish_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--min-smile-ratio",
+        type=float,
+        default=DEFAULT_MIN_SMILE_RATIO,
+        help=(
+            "Require strictly more than this fraction of detected faces smiling in [0.0, 1.0) "
+            f"(default: {DEFAULT_MIN_SMILE_RATIO})."
+        ),
+    )
+    parser.add_argument(
+        "--disable-smile-filter",
+        action="store_true",
+        help="Disable the >60%% smiling filter for photos with detected people.",
+    )
+    parser.add_argument(
         "--allow-unclassified-filters",
         action="store_true",
         help=(
@@ -959,10 +973,13 @@ def _run_publish_cli(
     if args.min_interest_score is not None and not (0.0 <= args.min_interest_score <= 1.0):
         err.write("Error: --min-interest-score must be in [0.0, 1.0].\n")
         return 2
-    curation_config = (
-        CurationConfig(min_interest_score=args.min_interest_score)
-        if args.min_interest_score is not None
-        else None
+    min_smile_ratio: float | None = None if args.disable_smile_filter else args.min_smile_ratio
+    if min_smile_ratio is not None and not (0.0 <= min_smile_ratio < 1.0):
+        err.write("Error: --min-smile-ratio must be in [0.0, 1.0).\n")
+        return 2
+    curation_config = CurationConfig(
+        min_interest_score=args.min_interest_score,
+        min_smile_ratio=min_smile_ratio,
     )
 
     remote_target: RemoteTarget | None = None
