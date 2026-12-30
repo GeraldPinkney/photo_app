@@ -8,6 +8,7 @@ from pathlib import Path
 
 from photo_app.analyzers.dedup import BurstCandidate, cluster, dhash, select_representatives
 from photo_app.analyzers.exif import extract_exif_and_image
+from photo_app.analyzers.faces import FaceSmileAnalyzer
 from photo_app.analyzers.quality import analyze_quality, sharpness_weights
 from photo_app.classifiers.base import Classifier
 from photo_app.models import (
@@ -33,6 +34,7 @@ class PhotoPipeline:
         admission_config: AdmissionConfig | None = None,
         dedup_config: DeduplicationConfig | None = None,
         skip_stage2_if_rejected: bool = False,
+        face_analyzer: FaceSmileAnalyzer | None = None,
     ) -> None:
         self._classifier = classifier
         self._categories = tuple(categories)
@@ -42,6 +44,7 @@ class PhotoPipeline:
         self._admission_config = admission_config or AdmissionConfig()
         self._dedup_config = dedup_config or DeduplicationConfig()
         self._skip_stage2_if_rejected = skip_stage2_if_rejected
+        self._face_analyzer = face_analyzer
 
     def _run_stage1_single(self, photo: Photo) -> PhotoAnalysis:
         exif_meta, image, error = extract_exif_and_image(photo.path, name_hint=photo.rel_path)
@@ -64,17 +67,23 @@ class PhotoPipeline:
         )
 
     def _run_stage2(self, analysis: PhotoAnalysis) -> PhotoAnalysis:
-        if self._classifier is None:
-            return analysis
-        if self._skip_stage2_if_rejected and self._should_skip_stage2(analysis):
-            return analysis
-        classification = self._classifier.classify(
-            analysis.photo,
-            categories=self._categories,
-            tags=self._tags,
-            exclusions=self._exclusions,
-        )
-        return replace(analysis, classification=classification)
+        updated = analysis
+        if self._classifier is not None and not (
+            self._skip_stage2_if_rejected and self._should_skip_stage2(updated)
+        ):
+            classification = self._classifier.classify(
+                updated.photo,
+                categories=self._categories,
+                tags=self._tags,
+                exclusions=self._exclusions,
+            )
+            updated = replace(updated, classification=classification)
+        if self._face_analyzer is not None and not (
+            self._skip_stage2_if_rejected and self._should_skip_stage2(updated)
+        ):
+            faces = self._face_analyzer.analyze(updated.photo)
+            updated = replace(updated, faces=faces)
+        return updated
 
     @staticmethod
     def _should_skip_stage2(analysis: PhotoAnalysis) -> bool:

@@ -23,6 +23,7 @@ from photo_app.analyzers.exif import register_heif_opener, to_rgb
 from photo_app.models import (
     AdmissionStatus,
     ClassificationResult,
+    FaceSummary,
     Photo,
     PhotoAnalysis,
     PhotoFingerprint,
@@ -30,7 +31,7 @@ from photo_app.models import (
     UserOverride,
 )
 
-CATALOG_SCHEMA_VERSION = 3
+CATALOG_SCHEMA_VERSION = 4
 DEFAULT_ANALYZER_VERSION = 1
 CACHE_MAX_LONG_SIDE = 1920
 CACHE_JPEG_QUALITY = 90
@@ -278,6 +279,20 @@ class CatalogEntry:
     longitude: float | None = None
     location: str | None = None
     interest_score: float | None = None
+    face_count: int | None = None
+    smiling_count: int | None = None
+    face_backend_version: str | None = None
+
+    @property
+    def faces(self) -> FaceSummary | None:
+        """Reconstruct a ``FaceSummary`` when face/smile analysis counts are stored."""
+        if self.face_count is None or self.smiling_count is None:
+            return None
+        return FaceSummary(
+            face_count=self.face_count,
+            smiling_count=self.smiling_count,
+            backend_version=self.face_backend_version,
+        )
 
     @property
     def fingerprint(self) -> PhotoFingerprint:
@@ -375,6 +390,9 @@ def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:
     raw_lon = row["longitude"] if "longitude" in keys else None
     raw_loc = row["location"] if "location" in keys else None
     raw_interest = row["interest_score"] if "interest_score" in keys else None
+    raw_face_count = row["face_count"] if "face_count" in keys else None
+    raw_smiling_count = row["smiling_count"] if "smiling_count" in keys else None
+    raw_face_backend = row["face_backend_version"] if "face_backend_version" in keys else None
     return CatalogEntry(
         rel_path=str(row["rel_path"]),
         local_cache_name=row["local_cache_name"],
@@ -414,6 +432,9 @@ def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:
         longitude=float(raw_lon) if raw_lon is not None else None,
         location=str(raw_loc) if raw_loc else None,
         interest_score=float(raw_interest) if raw_interest is not None else None,
+        face_count=int(raw_face_count) if raw_face_count is not None else None,
+        smiling_count=int(raw_smiling_count) if raw_smiling_count is not None else None,
+        face_backend_version=str(raw_face_backend) if raw_face_backend else None,
     )
 
 
@@ -475,10 +496,17 @@ _MIGRATION_V3_SQL = """
 ALTER TABLE photos ADD COLUMN interest_score REAL;
 """
 
+_MIGRATION_V4_SQL = """
+ALTER TABLE photos ADD COLUMN face_count INTEGER;
+ALTER TABLE photos ADD COLUMN smiling_count INTEGER;
+ALTER TABLE photos ADD COLUMN face_backend_version TEXT;
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_V1_SQL),
     (2, _MIGRATION_V2_SQL),
     (3, _MIGRATION_V3_SQL),
+    (4, _MIGRATION_V4_SQL),
 )
 
 
@@ -727,6 +755,10 @@ class PhotoCatalog:
         excluded_int = 1 if (cls is not None and cls.is_excluded) else 0
         model_version = cls.model_version if cls is not None else None
         interest_score = cls.interest_score if cls is not None else None
+        faces = analysis.faces
+        face_count = faces.face_count if faces is not None else None
+        smiling_count = faces.smiling_count if faces is not None else None
+        face_backend_version = faces.backend_version if faces is not None else None
         now_iso = datetime.now(UTC).isoformat()
 
         with self._conn:
@@ -761,13 +793,16 @@ class PhotoCatalog:
                     excluded,
                     model_version,
                     interest_score,
+                    face_count,
+                    smiling_count,
+                    face_backend_version,
                     latitude,
                     longitude,
                     location,
                     updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(rel_path) DO UPDATE SET
                     local_cache_name = excluded.local_cache_name,
@@ -797,6 +832,9 @@ class PhotoCatalog:
                     excluded = excluded.excluded,
                     model_version = excluded.model_version,
                     interest_score = excluded.interest_score,
+                    face_count = excluded.face_count,
+                    smiling_count = excluded.smiling_count,
+                    face_backend_version = excluded.face_backend_version,
                     latitude = excluded.latitude,
                     longitude = excluded.longitude,
                     location = excluded.location,
@@ -831,6 +869,9 @@ class PhotoCatalog:
                     excluded_int,
                     model_version,
                     interest_score,
+                    face_count,
+                    smiling_count,
+                    face_backend_version,
                     latitude,
                     longitude,
                     cleaned_location,
@@ -838,6 +879,37 @@ class PhotoCatalog:
                 ),
             )
 
+        entry = self.get(rel_path)
+        assert entry is not None
+        return entry
+
+    def checkpoint_faces(
+        self,
+        rel_path: str,
+        faces: FaceSummary,
+    ) -> CatalogEntry:
+        """Persist face/smile counts without altering Stage 1, Stage 2, overrides, or history."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE photos SET
+                    face_count = ?,
+                    smiling_count = ?,
+                    face_backend_version = ?,
+                    updated_at = ?
+                WHERE rel_path = ?
+                """,
+                (
+                    faces.face_count,
+                    faces.smiling_count,
+                    faces.backend_version,
+                    now_iso,
+                    rel_path,
+                ),
+            )
+        if cursor.rowcount == 0:
+            raise KeyError(f"Photo not found in catalog: {rel_path}")
         entry = self.get(rel_path)
         assert entry is not None
         return entry
